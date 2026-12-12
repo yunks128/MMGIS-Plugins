@@ -1,0 +1,48 @@
+{
+  "uuid": "8798e804-edd1-4941-9d60-329d4b96087d",
+  "id": "frozon-granuleoverlap",
+  "version": "1.0.0",
+  "type": "tool",
+  "tier": "experimental",
+  "author": "yunks128",
+  "license": "Apache-2.0",
+  "engines": { "mmgis": ">=5.2.0" },
+  "overridable": true,
+  "defaultIcon": "vector-intersection",
+  "description": "Find pairs of satellite scenes that overlap, filtered by overlap, days apart and date.",
+  "descriptionFull": {
+    "title": "Lists and maps the areas two granules share, colored by the number of days between them. Served by the GranuleOverlap backend plugin.",
+    "example": {
+      "apiRoute": "(string) route the overlap API is served from [default frozon_api]",
+      "maxFeatures": "(number) most overlaps drawn at once [default 2000]"
+    }
+  },
+  "hasVars": true,
+  "name": "GranuleOverlap",
+  "toolbarPriority": 1003,
+  "paths": {
+    "GranuleOverlapTool": "./GranuleOverlapTool"
+  },
+  "config": {
+    "rows": [
+      {
+        "components": [
+          {
+            "field": "variables.apiRoute",
+            "name": "API Route",
+            "description": "Route the overlap API is served from. Default: frozon_api",
+            "type": "text",
+            "width": 6
+          },
+          {
+            "field": "variables.maxFeatures",
+            "name": "Max Features",
+            "description": "Most overlaps drawn at once (up to 5000). Default: 2000",
+            "type": "number",
+            "width": 6
+          }
+        ]
+      }
+    ]
+  }
+}

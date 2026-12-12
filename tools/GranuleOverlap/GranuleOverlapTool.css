@@ -1,0 +1,89 @@
+#granuleOverlapPanel {
+    height: calc(100% - 40px);
+    box-sizing: border-box;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    color: var(--color-a6, #cfcfcf);
+}
+#granuleOverlapPanel label {
+    display: block;
+    margin: 10px 0 3px;
+    font-size: 11px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+#granuleOverlapPanel select {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 5px 6px;
+    color: inherit;
+    background: var(--color-a);
+    border: 1px solid var(--color-f, #555);
+    border-radius: 3px;
+}
+.granuleOverlapButtons {
+    display: flex;
+    gap: 8px;
+    margin-top: 14px;
+}
+.granuleOverlapButtons button {
+    flex: 1;
+    padding: 7px;
+    color: inherit;
+    cursor: pointer;
+    background: var(--color-a);
+    border: 1px solid var(--color-f, #555);
+    border-radius: 3px;
+}
+.granuleOverlapButtons button:first-child {
+    flex: 2;
+    color: white;
+    background: var(--color-c, #2680c2);
+}
+.granuleOverlapButtons button:disabled {
+    cursor: default;
+    opacity: 0.5;
+}
+#granuleOverlapStatus {
+    min-height: 16px;
+    margin: 12px 0 8px;
+    font-size: 12px;
+}
+#granuleOverlapStatus.error {
+    color: #e57373;
+}
+#granuleOverlapResults {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    font-size: 12px;
+}
+.granuleOverlapPair {
+    display: block;
+    width: 100%;
+    padding: 5px 6px;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    background: none;
+    border: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.granuleOverlapPair:hover,
+.granuleOverlapPair.selected {
+    background: rgba(255, 255, 255, 0.08);
+}
+.granuleOverlapPair span {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    margin-right: 6px;
+    border-radius: 2px;
+}
+.granuleOverlapPopup {
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}

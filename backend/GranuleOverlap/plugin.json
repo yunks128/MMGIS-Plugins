@@ -1,0 +1,14 @@
+{
+  "uuid": "3297216b-7d6b-4a69-8064-7dac4e4e7ad0",
+  "id": "frozon-granuleoverlap-backend",
+  "name": "GranuleOverlap",
+  "version": "1.0.0",
+  "type": "backend",
+  "tier": "experimental",
+  "description": "Serves precomputed granule overlap pairs to the GranuleOverlap tool.",
+  "author": "yunks128",
+  "license": "Apache-2.0",
+  "engines": { "mmgis": ">=5.2.0" },
+  "overridable": true,
+  "routes": { "prefix": "/frozon_api/overlaps", "auth": "user" }
+}
