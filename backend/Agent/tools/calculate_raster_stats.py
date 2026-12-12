@@ -35,6 +35,7 @@ except ImportError as exc:  # pragma: no cover - guard for missing dependency
 from rasterio.errors import WindowError
 from rasterio.windows import from_bounds, Window
 from rasterio.warp import transform, transform_bounds
+from rasterio.enums import Resampling
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -72,20 +73,60 @@ def _valid_pixels(array, nodata) -> np.ndarray:
     return data.compressed()
 
 
+# "full" mode reads at most this many pixels on the long side. Larger windows
+# (a pan-Arctic 100 m COG is ~40k px a side) are read from the COG overviews,
+# which keeps a whole-view mean to a second or two instead of half a minute.
+MAX_FULL_PX = 4096
+_DECIMATED = {"factor": 1}
+
+
+def _capped_read(src, window=None):
+    w = int(window.width) if window is not None else src.width
+    h = int(window.height) if window is not None else src.height
+    f = max(1, int(math.ceil(max(w, h) / MAX_FULL_PX)))
+    _DECIMATED["factor"] = f
+    if f == 1:
+        return src.read(1, window=window, masked=True)
+    return src.read(
+        1,
+        window=window,
+        masked=True,
+        out_shape=(max(1, h // f), max(1, w // f)),
+        resampling=Resampling.nearest,
+    )
+
+
+# Set from --bbox-crs/--bbox-proj: an exact area in a projected CRS, which
+# wins over the lon/lat bbox (whose envelope is far too big near the poles).
+_PROJECTED = {"crs": None, "bounds": None}
+
+
+def _projected_bounds(src):
+    if not _PROJECTED["bounds"]:
+        return None
+    b = tuple(_PROJECTED["bounds"])
+    if src.crs and src.crs.to_string() != _PROJECTED["crs"]:
+        b = transform_bounds(_PROJECTED["crs"], src.crs, *b, densify_pts=21)
+    return b
+
+
 def _read_band(src, bbox=None):
-    if bbox is None:
-        data = src.read(1, masked=True)
+    proj = _projected_bounds(src)
+    if bbox is None and proj is None:
+        data = _capped_read(src)
         return data, None
-    min_lon, min_lat, max_lon, max_lat = bbox
-    bounds = (min_lon, min_lat, max_lon, max_lat)
-    if src.crs and src.crs.to_string() not in ("EPSG:4326", "OGC:CRS84"):
+    bounds = proj or tuple(bbox)
+    if proj is None and src.crs and src.crs.to_string() not in ("EPSG:4326", "OGC:CRS84"):
         try:
             bounds = transform_bounds("EPSG:4326", src.crs, *bounds, densify_pts=21)
         except Exception as exc:
             raise RuntimeError(f"Unable to transform bbox to dataset CRS: {exc}") from exc
     try:
         window = from_bounds(*bounds, transform=src.transform)
-        data = src.read(1, window=window, masked=True)
+        window = window.intersection(
+            Window(0, 0, src.width, src.height)
+        )
+        data = _capped_read(src, window=window)
         return data, window
     except WindowError as exc:
         raise RuntimeError(f"Bbox {bbox} falls outside raster extent") from exc
@@ -154,10 +195,17 @@ def summarize_raster_full(src, bbox=None):
     band, _ = _read_band(src, bbox=bbox)
     stats = RunningStats(collect=True)
     stats.update(band, src.nodata)
-    return stats.finalize()
+    result = stats.finalize()
+    if _DECIMATED["factor"] > 1:
+        result["method"] = "overview"
+        result["overview_factor"] = _DECIMATED["factor"]
+    return result
 
 
 def _compute_window(src, bbox=None):
+    proj = _projected_bounds(src)
+    if proj is not None:
+        return from_bounds(*proj, transform=src.transform)
     if bbox is None:
         return Window(0, 0, src.width, src.height)
     min_lon, min_lat, max_lon, max_lat = bbox
@@ -245,6 +293,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         metavar=("MIN_LON", "MIN_LAT", "MAX_LON", "MAX_LAT"),
         help="Optional geographic bounding box (WGS84) to constrain the statistics.",
     )
+    parser.add_argument("--bbox-crs", help="CRS of --bbox-proj, e.g. EPSG:3413.")
+    parser.add_argument(
+        "--bbox-proj",
+        nargs=4,
+        type=float,
+        metavar=("MIN_X", "MIN_Y", "MAX_X", "MAX_Y"),
+        help="Exact area in --bbox-crs; takes precedence over --bbox.",
+    )
     parser.add_argument(
         "--mode",
         choices=["full", "tiled", "sampled"],
@@ -270,6 +326,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv or sys.argv[1:])
     try:
         bbox = tuple(args.bbox) if args.bbox else None
+        if args.bbox_proj and args.bbox_crs:
+            _PROJECTED["crs"] = args.bbox_crs.upper()
+            _PROJECTED["bounds"] = tuple(args.bbox_proj)
         if bbox and (bbox[0] >= bbox[2] or bbox[1] >= bbox[3]):
             raise ValueError("Invalid bbox ordering; expected min < max for lon/lat.")
         if not args.raster.exists():

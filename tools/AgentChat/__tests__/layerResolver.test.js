@@ -70,4 +70,40 @@ describe('AgentChat layerResolver', () => {
         expect(result.ambiguous).not.toBe(true)
         expect(result.match?.uuid).toBe('efaca54b-6861-48ee-8a03-cbc0a4d8591b')
     })
+
+    test('exact layer name wins even when the sentence names a domain the layer text lacks', () => {
+        // frozon_ops: "Concentration" sits in an OSI SAF group and its source id
+        // (frozon-osisaf-sic-daily) never says "sea ice", while a group header does.
+        const layers = [
+            {
+                id: 'hdr',
+                displayName: 'SWOT Sea Ice Motion (trial)',
+                canonical: 'SWOT Sea Ice Motion (trial)',
+                config: { type: 'header' },
+                visible: false,
+            },
+            {
+                id: 'sic',
+                displayName: 'Concentration',
+                canonical: 'Concentration',
+                config: { type: 'tile', url: 'frozon-osisaf-sic-daily' },
+                visible: false,
+            },
+        ]
+        const result = resolveLayerSelection({
+            requestedName: 'Concentration',
+            userQuery: 'Turn on sea ice concentration',
+            layers,
+        })
+        expect(result.match?.uuid).toBe('sic')
+    })
+
+    test('a group header does not beat a real layer on a partial match', () => {
+        const layers = [
+            { id: 'hdr', displayName: 'Sea Ice', canonical: 'Sea Ice', config: { type: 'header' } },
+            { id: 'lyr', displayName: 'Sea Ice Extent', canonical: 'Sea Ice Extent', config: { type: 'tile' } },
+        ]
+        const result = resolveLayerSelection({ requestedName: 'sea ice extent map', layers })
+        expect(result.match?.uuid).toBe('lyr')
+    })
 })

@@ -1,3 +1,43 @@
+
+import { viewportLatLngBounds } from '@basics/Layers_/capture/LayerCapturer'
+
+// "Current view" as an analysis area. `bbox` stays the lon/lat envelope for
+// callers that need degrees, but in a polar projection that envelope (taken
+// back into the map CRS) covers several times what is on screen. So the area
+// also carries the viewport rectangle in the map's own CRS, which the
+// analytics backend uses when present, and `isView` tells drawAreaHighlight
+// not to draw or refit: the whole screen is the area.
+function currentViewArea(map, label) {
+    const b = viewportLatLngBounds(map)
+    const bbox = [b.minx, b.miny, b.maxx, b.maxy]
+    const crs = map.options?.crs
+    const code = crs?.code
+    if (code && code !== 'EPSG:3857' && code !== 'EPSG:4326' && crs.project) {
+        const s = map.getSize()
+        const xs = []
+        const ys = []
+        for (const p of [[0, 0], [s.x, 0], [s.x, s.y], [0, s.y]]) {
+            const q = crs.project(map.containerPointToLatLng(p))
+            xs.push(q.x)
+            ys.push(q.y)
+        }
+        const v = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+        // travels with the array so every analytics request picks it up
+        if (v.every(Number.isFinite)) bbox.view = { crs: code, bounds: v }
+    }
+    return { label: label || 'current map view', bbox, isView: true }
+}
+
+function setBboxParams(params, bbox) {
+    params.set('lon_min', bbox[0])
+    params.set('lat_min', bbox[1])
+    params.set('lon_max', bbox[2])
+    params.set('lat_max', bbox[3])
+    if (bbox.view) {
+        params.set('bbox_crs', bbox.view.crs)
+        params.set('bbox_proj', bbox.view.bounds.join(','))
+    }
+}
 // Shared utility functions for AgentChat renderers
 // Extracted from renderers.js to support modular functionality
 
@@ -193,16 +233,7 @@ export function resolveArea(name) {
     }
     const map = window.mmgisAPI?.map
     if (map) {
-        const bounds = map.getBounds()
-        return {
-            label: name || 'current map view',
-            bbox: [
-                bounds.getWest(),
-                bounds.getSouth(),
-                bounds.getEast(),
-                bounds.getNorth(),
-            ],
-        }
+        return currentViewArea(map, name)
     }
     return null
 }
@@ -400,10 +431,7 @@ export async function fetchAnalyticsStatistics(layerKey, bbox, timeRange, layerN
         bbox.length === 4 &&
         bbox.every((value) => Number.isFinite(value))
     ) {
-        params.set('lon_min', bbox[0])
-        params.set('lat_min', bbox[1])
-        params.set('lon_max', bbox[2])
-        params.set('lat_max', bbox[3])
+        setBboxParams(params, bbox)
     }
     if (timeRange && typeof timeRange === 'object') {
         if (timeRange.start) params.set('time_start', timeRange.start)
@@ -511,6 +539,7 @@ export function computeHistogramQuantiles(histogram, percentiles) {
 export function drawAreaHighlight(area, key, options = {}) {
     const map = ensureMap()
     const group = ensureOverlayGroup(key)
+    if (area.isView) return { group, bounds: map.getBounds() }
     const bounds = window.L.latLngBounds(
         window.L.latLng(area.bbox[1], area.bbox[0]),
         window.L.latLng(area.bbox[3], area.bbox[2])

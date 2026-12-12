@@ -3,7 +3,7 @@
   "kind": "mmgis-tool-registry",
   "tools": [
     {
-      "description": "Compute a difference map between two layers and visualize the result.",
+      "description": "Compute a difference map (layer_a minus layer_b) and draw it on the map. Works between two layers, or between two dates of the same layer (change over time).",
       "execution": {
         "adapter": "custom",
         "ui": {
@@ -17,6 +17,12 @@
             "type": "string"
           },
           "layer_b": {
+            "type": "string"
+          },
+          "time_a": {
+            "type": "string"
+          },
+          "time_b": {
             "type": "string"
           }
         },
@@ -39,6 +45,14 @@
             "description": "Display name or alias of the subtrahend layer.",
             "minLength": 1,
             "type": "string"
+          },
+          "time_a": {
+            "type": "string",
+            "description": "Optional date (YYYY-MM-DD) for layer_a; default is the map's current date."
+          },
+          "time_b": {
+            "type": "string",
+            "description": "Optional date (YYYY-MM-DD) for layer_b; default is the map's current date. To map how ONE layer changed over time, pass the same layer as layer_a and layer_b with time_a = later date and time_b = earlier date."
           }
         },
         "required": [
@@ -49,7 +63,7 @@
       }
     },
     {
-      "description": "Compute mean, standard deviation, and 25/50/75 percentiles for a layer over a named geographic region. Minor typos or paraphrased layer names are normalized automatically; the Copilot confirms the intent to calculate averages when necessary.",
+      "description": "Compute mean, standard deviation, and 25/50/75 percentiles for a layer over a named geographic region. Minor typos or paraphrased layer names are normalized automatically; the Assistant confirms the intent to calculate averages when necessary.",
       "execution": {
         "adapter": "custom",
         "ui": {

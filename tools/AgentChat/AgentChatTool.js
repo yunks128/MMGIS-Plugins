@@ -1,4 +1,4 @@
-/* MMGIS Copilot - Floating Chat Tool (plain HTML)
+/* MMGIS Assistant - Floating Chat Tool (plain HTML)
    - Resizable, draggable, closable overlay that never blocks MMGIS UI.
    - No external UI libraries or asset loading.
    - Citations and trace use <details> only.
@@ -20,6 +20,12 @@ import {
     normalizeLayerText,
     resolveLayerSelection,
 } from './layerResolver'
+import {
+    describeLayers,
+    buildSuggestionPool,
+    buildDemoQueries,
+    buildContextualSuggestions,
+} from './suggestionBuilder'
 import './AgentChatTool.css'
 const HISTORY_KEY = 'mmgis.agent.chat.history.v1'
 const CONVERSATION_ID_KEY = 'mmgis.agent.chat.conversationId'
@@ -27,37 +33,6 @@ const TRACE_PREF_KEY = 'mmgis.agent.chat.showDebug'
 const DEMO_INDEX_KEY = 'mmgis_copilot_demo_index'
 const OVERLAY_ID = 'mmgis-agentchat-overlay'
 const PANEL_ID = 'mmgis-agentchat-panel'
-const TOPBAR_LAUNCHER_ID = 'mmgisCopilotTopbarButton'
-const TOPBAR_WRAPPER_ID = 'mmgisCopilotTopbarWrapper'
-const DEFAULT_DEMO_QUERIES = [
-    'What is MMGIS?',
-    'List layers',
-    'Turn on SWOT binned Freeboard',
-    'Show statistics of SWOT freeboard for the full layer extent',
-    'Highlight areas where SWOT daily freeboard exceeds 0.1m',
-    'Focus on the Chukchi Sea Region',
-]
-// Base suggestions that work regardless of layers
-const BASE_COPILOT_SUGGESTIONS = [
-    'List layers',
-    'Which layers can I analyze?',
-    'Show analyzable layers',
-    'Tell me about MMGIS',
-    'What time range is available for the current layer?',
-    'Move the time slider to the latest date',
-    'Set time to January 2024',
-    'Zoom to the Beaufort Sea and list visible layers',
-    'Show statistics of SWOT freeboard for the full layer extent',
-    'Highlight areas where SWOT daily freeboard exceeds 0.1m',
-]
-const ZOOM_SUGGESTION_REGIONS = [
-    'Arctic Ocean',
-    'Beaufort Sea',
-    'Chukchi Sea',
-    'Greenland Sea',
-    'Laptev Sea',
-]
-const ZOOM_SUGGESTION_LEVELS = [3, 4, 5, 6, 7]
 const COPILOT_SUGGESTION_CHIP_RANGE = { min: 5, max: 8 }
 const LOCAL_REGION_VIEWS = {
     'point barrow': { lat: 71.3875, lon: -156.4797, zoom: 6 },
@@ -67,92 +42,35 @@ const LOCAL_REGION_VIEWS = {
     'arctic ocean': { lat: 78.5, lon: -150, zoom: 3 },
 }
 
+// Example queries are generated from the loaded mission's layers (see
+// suggestionBuilder.js). A mission can pin its own lists with the AgentChat
+// tool variables `exampleQueries` and `demoQueries`.
+function getAgentChatVars() {
+    const tools = L_?.configData?.tools
+    if (!Array.isArray(tools)) return {}
+    const tool = tools.find((t) => t && t.name === 'AgentChat')
+    return (tool && tool.variables) || {}
+}
+
+function currentLayerFacts() {
+    if (typeof L_ === 'undefined' || !L_?.layers?.data) return []
+    const on = L_.layers.on || {}
+    const visible = Object.keys(on).filter((k) => on[k])
+    return describeLayers(L_.layers.data, { visible })
+}
+
 function getCopilotSuggestionPool() {
-    const zoomSuggestions = buildZoomSuggestions()
-    const dynamicLayerSuggestions = buildDynamicLayerSuggestions()
-    const merged = [...BASE_COPILOT_SUGGESTIONS, ...zoomSuggestions, ...dynamicLayerSuggestions]
-    return Array.from(new Set(merged))
+    return buildSuggestionPool({
+        layers: currentLayerFacts(),
+        overrides: getAgentChatVars().exampleQueries,
+    })
 }
 
-function buildDynamicLayerSuggestions() {
-    const suggestions = []
-    
-    // Try to get current layers from L_
-    if (typeof L_ !== 'undefined' && L_?.layers?.data) {
-        const layers = Object.values(L_.layers.data)
-        const layerNames = layers.map(l => l.display_name || l.displayName || l.name).filter(Boolean)
-        
-        // Find specific types of layers for targeted suggestions
-        const swotLayers = layerNames.filter(name => name.toLowerCase().includes('swot'))
-        const icesatLayers = layerNames.filter(name => name.toLowerCase().includes('icesat'))
-        const seaIceLayers = layerNames.filter(name => name.toLowerCase().includes('sea ice'))
-        const freeboardLayers = layerNames.filter(name => name.toLowerCase().includes('freeboard'))
-        
-        // Generate layer-specific suggestions
-        if (swotLayers.length > 0) {
-            suggestions.push(`Toggle on the ${swotLayers[0]}`)
-            suggestions.push(`Show statistics for ${swotLayers[0]}`)
-            if (freeboardLayers.length > 0) {
-                suggestions.push(`Highlight areas where SWOT daily freeboard exceeds 0.1m`)
-                suggestions.push(`Show statistics of SWOT freeboard for the full layer extent`)
-                suggestions.push(`Animate ${swotLayers[0]} over time`)
-            }
-        }
-        
-        if (icesatLayers.length > 0 && swotLayers.length > 0) {
-            suggestions.push(`What is the difference between ${swotLayers[0]} and ${icesatLayers[0]}?`)
-        }
-        
-        if (seaIceLayers.length > 0) {
-        }
-        
-        // Add general layer suggestions for whatever is available
-        const analyzableLayers = layerNames.filter(name => {
-            const lower = name.toLowerCase()
-            return lower.includes('swot') || lower.includes('icesat') || 
-                   lower.includes('concentration') || lower.includes('snow') ||
-                   lower.includes('freeboard') || lower.includes('sentinel')
-        })
-        
-        if (analyzableLayers.length > 0) {
-            const randomLayer = analyzableLayers[Math.floor(Math.random() * analyzableLayers.length)]
-            suggestions.push(`Calculate mean for ${randomLayer}`)
-            suggestions.push(`Highlight areas where ${randomLayer} exceeds 0.1m`)
-        }
-    }
-    
-    // Add fallback suggestions if no dynamic ones were generated
-    if (suggestions.length === 0) {
-        suggestions.push('Turn on a data layer to analyze')
-        suggestions.push('Show available data layers')
-    }
-    
-    return suggestions
-}
-
-function buildZoomSuggestions() {
-    if (!ZOOM_SUGGESTION_REGIONS.length) return []
-    return ZOOM_SUGGESTION_REGIONS.map((region) =>
-        formatZoomSuggestion(region)
-    ).filter(Boolean)
-}
-
-function formatZoomSuggestion(region) {
-    const trimmed = typeof region === 'string' ? region.trim() : ''
-    if (!trimmed) return null
-    const prefix = Math.random() < 0.5 ? 'Zoom into' : 'Zoom to'
-    const includeZoom =
-        ZOOM_SUGGESTION_LEVELS.length &&
-        Math.random() < 0.7
-    if (!includeZoom) {
-        return `${prefix} the ${trimmed}`
-    }
-    const level =
-        ZOOM_SUGGESTION_LEVELS[
-            Math.floor(Math.random() * ZOOM_SUGGESTION_LEVELS.length)
-        ]
-    const connector = Math.random() < 0.5 ? 'with' : 'at'
-    return `${prefix} the ${trimmed} ${connector} zoom level ${level}`
+function getDemoQueries() {
+    return buildDemoQueries({
+        layers: currentLayerFacts(),
+        overrides: getAgentChatVars().demoQueries,
+    })
 }
 
 // IMPORTANT: declare before any reference (avoid TDZ)
@@ -164,13 +82,10 @@ const AgentChatTool = {
     ownWindow: true,
     MMGISInterface: null,
     made: false,
-    initialize: function () {
-        ensureTopbarLauncher()
-    },
+    initialize: function () {},
     make() {
         this.MMGISInterface = new interfaceWithMMGIS()
         this.made = true
-        ensureTopbarLauncher()
         syncSeparatedToolState(true)
     },
     destroy() {
@@ -218,8 +133,8 @@ function interfaceWithMMGIS() {
         currentPlaceholder: null,
         lastInputHadText: false,
         layerVisibilityListener: null,
-        demoQueries: DEFAULT_DEMO_QUERIES.slice(),
-        demoIndex: loadDemoIndex(DEFAULT_DEMO_QUERIES.length),
+        demoQueries: [],
+        demoIndex: 0,
         lastUserQuery: '',
         conversationId: loadConversationId(),
     }
@@ -609,6 +524,10 @@ function interfaceWithMMGIS() {
         wireInputPlaceholderBehavior()
         loadDemoQueries()
         listenForToolRegistryChanges()
+        // Keep the example chips in step with the layers on the map.
+        L_.subscribeOnLayerToggle?.('AgentChat_suggestions', () => {
+            if (!state.history.length) renderSuggestions()
+        })
 
         renderMessages()
         scrollTranscript()
@@ -631,7 +550,7 @@ function interfaceWithMMGIS() {
           <div class="ac-header-left">
             <div class="ac-avatar"><i class="mdi mdi-robot-outline mdi-18px"></i></div>
             <div class="ac-title-wrap">
-              <div id="agentchat-title" class="ac-title">MMGIS Copilot</div>
+              <div id="agentchat-title" class="ac-title">MMGIS Assistant</div>
               <div class="ac-subtitle">Ask questions, control layers, explore docs.</div>
             </div>
           </div>
@@ -669,7 +588,7 @@ function interfaceWithMMGIS() {
 
         <div class="ac-composer">
           <form id="agentChatComposer" class="ac-composer-row">
-            <input id="agentChatInput" type="text" autocomplete="off" placeholder="Ask the Copilot" class="ac-input" />
+            <input id="agentChatInput" type="text" autocomplete="off" placeholder="Ask the Assistant" class="ac-input" />
             <button id="agentChatSend" type="submit" class="ac-btn-primary">Send</button>
           </form>
         </div>
@@ -761,7 +680,7 @@ function interfaceWithMMGIS() {
         const queries =
             Array.isArray(state.demoQueries) && state.demoQueries.length
                 ? state.demoQueries
-                : DEFAULT_DEMO_QUERIES
+                : getDemoQueries()
         const currentIndex = clampDemoIndex(state.demoIndex, queries.length)
         const query = queries[currentIndex]
         if (!query) return
@@ -1043,7 +962,7 @@ function interfaceWithMMGIS() {
             }
         } catch (err) {
             console.error('AgentChat request failed', err)
-            pushSystem('Copilot request failed. Please try again.')
+            pushSystem('Assistant request failed. Please try again.')
         } finally {
             endThinking(requestId)
             state.sendBtn?.removeAttribute('data-loading')
@@ -1118,7 +1037,7 @@ function interfaceWithMMGIS() {
             const messageText =
                 err && err.message ? err.message : 'Unknown error'
             pushSystem(
-                'Error contacting the copilot service. Check your network or server logs.'
+                'Error contacting the assistant service. Check your network or server logs.'
             )
             return {
                 text: 'Agent is unavailable.',
@@ -1182,7 +1101,7 @@ function interfaceWithMMGIS() {
         return `
       <section class="ac-welcome" aria-live="polite">
         <p class="ac-welcome-text">
-          Ask the Copilot about MMGIS, list layers, toggle data, or explore documentation.
+          Ask the Assistant about MMGIS, list layers, toggle data, or explore documentation.
         </p>
       </section>
     `
@@ -1201,7 +1120,7 @@ function interfaceWithMMGIS() {
         const t = stamp(entry.timestamp)
         const isA = entry.role === 'assistant'
         const isU = entry.role === 'user'
-        const roleLabel = isA ? 'Copilot' : isU ? 'You' : 'System'
+        const roleLabel = isA ? 'Assistant' : isU ? 'You' : 'System'
         const bubbleClass = isA
             ? 'ac-bubble-a'
             : isU
@@ -2158,30 +2077,34 @@ function interfaceWithMMGIS() {
         return queries
     }
 
+    // The ▶ demo tour comes from this mission's layers (or the tool's
+    // `demoQueries` variable). The server's shared list is only a fallback for
+    // a mission with no layers, since it names datasets other missions lack.
     async function loadDemoQueries() {
-        let queries = DEFAULT_DEMO_QUERIES.slice()
-        try {
-            const res = await fetch(
-                window.mmgisglobal.ROOT_PATH + '/api/agent/copilot/demo-queries',
-                {
-                    method: 'GET',
-                    cache: 'no-store',
-                    headers: { 'Content-Type': 'application/json' },
+        let queries = getDemoQueries()
+        if (queries.length <= 2) {
+            try {
+                const res = await fetch(
+                    window.mmgisglobal.ROOT_PATH +
+                        '/api/agent/copilot/demo-queries',
+                    {
+                        method: 'GET',
+                        cache: 'no-store',
+                        headers: { 'Content-Type': 'application/json' },
+                    }
+                )
+                if (res.ok) {
+                    const parsed = sanitizeDemoQueries(await res.json())
+                    if (parsed) queries = parsed
                 }
-            )
-            if (!res.ok) {
-                throw new Error(`Failed to load demo queries: ${res.status}`)
-            }
-            const payload = await res.json()
-            const parsed = sanitizeDemoQueries(payload)
-            if (!parsed) {
-                throw new Error('Demo queries response is invalid')
-            }
-            queries = parsed
-        } catch (_) {}
+            } catch (_) {}
+        }
 
         state.demoQueries = queries
-        state.demoIndex = clampDemoIndex(state.demoIndex, state.demoQueries.length)
+        state.demoIndex = clampDemoIndex(
+            loadDemoIndex(queries.length),
+            state.demoQueries.length
+        )
         saveDemoIndex(state.demoIndex)
         syncHeaderActionStates()
     }
@@ -2239,9 +2162,17 @@ function interfaceWithMMGIS() {
         return html(s).replace(/"/g, '%22')
     }
 
+    // Regenerated when the set of visible layers changes, so the chips
+    // feature what the user has on the map.
     function ensureWelcomeSuggestions() {
-        if (!state.welcomeSuggestions) {
+        const on = L_?.layers?.on || {}
+        const key = Object.keys(on)
+            .filter((k) => on[k])
+            .sort()
+            .join('|')
+        if (!state.welcomeSuggestions || state.welcomeSuggestionsKey !== key) {
             state.welcomeSuggestions = createWelcomeSuggestions()
+            state.welcomeSuggestionsKey = key
         }
         return state.welcomeSuggestions
     }
@@ -2270,82 +2201,17 @@ function interfaceWithMMGIS() {
     }
 
     function createContextualSuggestions() {
-        const lastMessages = state.history.slice(-6) // Look at last 6 messages
-        const contextualSuggestions = []
+        const lastMessages = state.history.slice(-6)
+        const lastUserMessage = lastMessages.filter((m) => m.role === 'user').slice(-1)[0]
+        const lastAssistantMessage = lastMessages
+            .filter((m) => m.role === 'assistant')
+            .slice(-1)[0]
         const baseSuggestions = getCopilotSuggestionPool()
-
-        // Get current layer information for context-aware suggestions
-        const currentLayers = state.layerIndex.map(l => l.displayName || l.name).filter(Boolean)
-        const visibleLayers = state.layerIndex.filter(l => l.visible).map(l => l.displayName || l.name)
-        
-        // Analyze recent conversation for context
-        const lastUserMessage = lastMessages.filter(msg => msg.role === 'user').slice(-1)[0]
-        const lastAssistantMessage = lastMessages.filter(msg => msg.role === 'assistant').slice(-1)[0]
-        
-        // Generate follow-up suggestions based on conversation
-        if (lastUserMessage && lastAssistantMessage) {
-            const userContent = (lastUserMessage.content || '').toLowerCase()
-            const assistantContent = (lastAssistantMessage.content || '').toLowerCase()
-
-            // Layer-related follow-ups
-            if (userContent.includes('layer') || assistantContent.includes('layer')) {
-                contextualSuggestions.push(
-                    'What other layers are available?',
-                    'Set layer opacity to 50%',
-                    'Show me layer information'
-                )
-                
-                // Add specific layer suggestions if available
-                if (visibleLayers.length > 0) {
-                    contextualSuggestions.push(`Analyze ${visibleLayers[0]}`)
-                }
-            }
-
-            // Time-related follow-ups
-            if (userContent.includes('time') || assistantContent.includes('time') || userContent.includes('date')) {
-                contextualSuggestions.push(
-                    'Show available time range',
-                    'Move to latest date',
-                    'Go to January 2024'
-                )
-            }
-
-            // Analysis follow-ups
-            if (userContent.includes('analyze') || userContent.includes('mean') || userContent.includes('statistic')) {
-                contextualSuggestions.push(
-                    'Highlight areas where SWOT daily freeboard exceeds 0.1m',
-                    'Show statistics of SWOT freeboard for the full layer extent',
-                    'Compare with other layers'
-                )
-            }
-
-            // Geographic follow-ups
-            if (userContent.includes('zoom') || userContent.includes('region') || userContent.includes('sea')) {
-                contextualSuggestions.push(
-                    'Zoom to Arctic Ocean',
-                    'Show Beaufort Sea region',
-                    'List visible layers in this area'
-                )
-            }
-
-            // Dynamic layer-specific follow-ups based on actual data
-            const hasSwot = currentLayers.some(l => l.toLowerCase().includes('swot'))
-            const hasIcesat = currentLayers.some(l => l.toLowerCase().includes('icesat'))
-            const hasFreeboard = currentLayers.some(l => l.toLowerCase().includes('freeboard'))
-            
-            if (userContent.includes('ice') || userContent.includes('thickness') || userContent.includes('freeboard')) {
-                if (hasSwot && hasIcesat) {
-                    contextualSuggestions.push('Compare SWOT vs ICESat-2 data')
-                }
-                if (hasFreeboard) {
-                    contextualSuggestions.push('Highlight areas where SWOT daily freeboard exceeds 0.1m')
-                }
-                const iceLayer = currentLayers.find(l => l.toLowerCase().includes('ice') || l.toLowerCase().includes('concentration'))
-                if (iceLayer) {
-                    contextualSuggestions.push(`Show ${iceLayer} changes`)
-                }
-            }
-        }
+        const contextualSuggestions = buildContextualSuggestions({
+            layers: currentLayerFacts(),
+            lastUser: lastUserMessage?.content || '',
+            lastAssistant: lastAssistantMessage?.content || '',
+        })
 
         // Mix contextual suggestions with base suggestions
         const allSuggestions = [...new Set([...contextualSuggestions, ...baseSuggestions])]
@@ -2408,7 +2274,7 @@ function interfaceWithMMGIS() {
 
     function applyInputPlaceholder(text) {
         if (!state.inputEl) return
-        const formatted = text ? `Ask: "${text}"` : 'Ask the Copilot'
+        const formatted = text ? `Ask: "${text}"` : 'Ask the Assistant'
         state.inputEl.setAttribute('placeholder', formatted)
     }
 
@@ -2464,8 +2330,8 @@ function interfaceWithMMGIS() {
 }
 
 // Keep the toolbar button active-state and separated-tool registries in
-// sync when the chat is opened/closed from anywhere (robot icon, topbar
-// launcher, or the overlay's own close button)
+// sync when the chat is opened/closed from anywhere (robot icon or the
+// overlay's own close button)
 function syncSeparatedToolState(open) {
     try {
         const store = useUIStore.getState()
@@ -2480,84 +2346,6 @@ function syncSeparatedToolState(open) {
             if (open) controller.activeSeparatedTools.push('AgentChatTool')
         }
     } catch (_) {}
-}
-
-function ensureTopbarLauncher(retry = 0) {
-    try {
-        document
-            .querySelectorAll('.mmgis-copilot-launcher')
-            .forEach((el) => el.remove())
-    } catch (_) {}
-
-    const topBar =
-        document.getElementById('loginDiv') ||
-        document.getElementById('topBarRight')
-    if (!topBar) {
-        if (retry < 20) setTimeout(() => ensureTopbarLauncher(retry + 1), 250)
-        return
-    }
-
-    let wrapper = document.getElementById(TOPBAR_WRAPPER_ID)
-    if (!wrapper) {
-        wrapper = document.createElement('div')
-        wrapper.id = TOPBAR_WRAPPER_ID
-        wrapper.style.display = 'flex'
-        wrapper.style.flexDirection = 'column'
-        wrapper.style.alignItems = 'center'
-        wrapper.style.justifyContent = 'center'
-        wrapper.style.marginLeft = '6px'
-        wrapper.style.pointerEvents = 'auto'
-        const insertionPoint =
-            topBar.querySelector('#loginoutButton') ||
-            topBar.querySelector('#forceSignupButton')?.nextSibling ||
-            null
-        topBar.insertBefore(wrapper, insertionPoint)
-    }
-
-    let button = document.getElementById(TOPBAR_LAUNCHER_ID)
-    if (!button) {
-        button = document.createElement('button')
-        button.id = TOPBAR_LAUNCHER_ID
-        button.type = 'button'
-        button.className = 'mmgis-copilot-button mdi mdi-robot-outline'
-        button.setAttribute('aria-label', 'Open MMGIS Copilot')
-        button.setAttribute('title', 'Open MMGIS Copilot')
-        button.addEventListener('click', (evt) => {
-            evt.preventDefault()
-            evt.stopPropagation()
-            openFromTopbar()
-        })
-        wrapper.appendChild(button)
-    }
-
-    if (!wrapper.querySelector('.mmgis-copilot-label')) {
-        const label = document.createElement('span')
-        label.className = 'mmgis-copilot-label'
-        label.textContent = 'Copilot'
-        wrapper.appendChild(label)
-    }
-}
-
-function openFromTopbar(attempt = 0) {
-    try {
-        const controller = window.ToolController_
-        if (!controller || !controller.toolModules)
-            throw new Error('Tool controller unavailable')
-        const tM = controller.toolModules['AgentChatTool']
-        if (!tM) throw new Error('AgentChat tool not registered')
-        // Toggle via the separated-tool lifecycle (same as the toolbar's
-        // robot button) — makeTool() is for panel tools and would make
-        // AgentChat the active tool, closing it on any tool switch
-        if (tM.made) tM.destroy()
-        else tM.make('toolContentSeparated_AgentChat')
-    } catch (err) {
-        if (attempt < 5) {
-            setTimeout(() => openFromTopbar(attempt + 1), 200)
-        } else {
-            // eslint-disable-next-line no-console
-            console.warn('Failed to open AgentChat from topbar:', err?.message)
-        }
-    }
 }
 
 export default AgentChatTool

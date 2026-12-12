@@ -4,6 +4,7 @@
  */
 
 import * as GeoTIFF from 'geotiff';
+import { viewportLatLngBounds } from '@basics/Layers_/capture/LayerCapturer';
 
 // Configuration
 const TILE_SIZE = 256;
@@ -513,13 +514,9 @@ function interpolateColor(color1, color2, t) {
  */
 function getCurrentViewportBounds() {
     if (window.mmgisAPI && window.mmgisAPI.map) {
-        const bounds = window.mmgisAPI.map.getBounds();
-        return [
-            bounds.getWest(),
-            bounds.getSouth(),
-            bounds.getEast(),
-            bounds.getNorth()
-        ];
+        // getBounds() collapses to a thin band in polar projections
+        const b = viewportLatLngBounds(window.mmgisAPI.map);
+        return [b.minx, b.miny, b.maxx, b.maxy];
     }
     // Default bounds
     return [-180, -90, 180, 90];

@@ -28,7 +28,7 @@ async function runCopilotTests(options = {}) {
             
             if (!input || !sendBtn) {
                 // Try to open the copilot first
-                const copilotBtn = document.querySelector('#mmgisCopilotTopbarButton');
+                const copilotBtn = document.querySelector('#toolButtonSeparated_AgentChat');
                 if (copilotBtn) {
                     copilotBtn.click();
                     await new Promise(resolve => setTimeout(resolve, 1000));

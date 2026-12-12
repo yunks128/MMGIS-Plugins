@@ -14,7 +14,18 @@ const { reloadRegistry } = require("../registryManager");
 
 const router = express.Router();
 
-const REPO_ROOT = path.resolve(__dirname, "../../../../");
+// The MMGIS root is the nearest ancestor holding Missions/. A fixed "../../../../"
+// only fits one install depth; under plugins/MMGIS-Plugins it lands on plugins/.
+const REPO_ROOT = (() => {
+  let dir = __dirname;
+  for (let i = 0; i < 8; i++) {
+    if (fs.existsSync(path.join(dir, "Missions"))) return dir;
+    const up = path.dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  return path.resolve(__dirname, "../../../../");
+})();
 const DEFAULT_MISSION = process.env.FROZON_DEFAULT_MISSION || "frozon";
 const RASTER_STATS_SCRIPT = path.resolve(
   __dirname,
@@ -271,7 +282,8 @@ async function buildLayerCatalog(mission) {
     console.warn(`Failed to load layer config for mission ${missionName}:`, error?.message);
     catalog = [];
   }
-  layerCatalogCache.set(missionName, catalog);
+  // An empty catalog usually means the config wasn't reachable yet; don't pin it.
+  if (catalog.length) layerCatalogCache.set(missionName, catalog);
   return catalog;
 }
 
@@ -421,7 +433,53 @@ function scoreCatalog(catalog, targetNorm) {
   return scored;
 }
 
-async function findLayerRaster(layerName, mission) {
+// STAC-collection layers name a collection, not a file. Ask the local STAC API
+// for the item covering the requested time (else the latest one before it) and
+// map its asset href (served as /Missions/...) onto the file on disk.
+const STAC_BASE =
+  process.env.AGENT_STAC_URL ||
+  `http://127.0.0.1:${process.env.STAC_PORT || 8881}`;
+
+async function resolveStacCollectionRaster(collection, timeRange = {}) {
+  if (!collection || /^https?:\/\//i.test(collection)) return null;
+  const end = timeRange.end || timeRange.start || null;
+  const start = timeRange.start || null;
+  const queries = [];
+  if (start && end) queries.push(`datetime=${encodeURIComponent(`${start}/${end}`)}`);
+  queries.push(
+    `datetime=${encodeURIComponent(`../${end || new Date().toISOString()}`)}&sortby=-datetime`,
+  );
+  for (const q of queries) {
+    try {
+      const res = await fetch(
+        `${STAC_BASE}/search?collections=${encodeURIComponent(collection)}&limit=1&${q}`,
+      );
+      if (!res.ok) continue;
+      const body = await res.json();
+      const item = body?.features?.[0];
+      if (!item) continue;
+      for (const asset of Object.values(item.assets || {})) {
+        const href = asset?.href;
+        if (typeof href !== "string" || !/\.tif[f]?$/i.test(href)) continue;
+        const local = href.startsWith("/Missions/")
+          ? path.join(REPO_ROOT, href)
+          : href.startsWith("file://")
+            ? href.slice(7)
+            : href;
+        if (fs.existsSync(local)) {
+          return {
+            path: local,
+            datetime:
+              item.properties?.datetime || item.properties?.start_datetime || null,
+          };
+        }
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+async function findLayerRaster(layerName, mission, timeRange = {}) {
   const catalog = await buildLayerCatalog(mission);
   const targetNorm = normalizeName(layerName);
   const scored = scoreCatalog(catalog, targetNorm);
@@ -444,6 +502,12 @@ async function findLayerRaster(layerName, mission) {
     const MIN_SCORE_RATIO = isTopGroup ? 0.5 : 0.6;
     for (const { entry, score } of scored) {
       if (topScore > 0 && score / topScore < MIN_SCORE_RATIO) break;
+      if (entry.sourceType === "stac-collection") {
+        const stac = await resolveStacCollectionRaster(entry.sources[0], timeRange);
+        if (stac) {
+          return { name: entry.name, path: stac.path, score, datetime: stac.datetime };
+        }
+      }
       const resolved = resolveRasterPathFromSources(entry.sources, mission);
       if (resolved) {
         return { name: entry.name, path: resolved, score };
@@ -464,11 +528,19 @@ async function findLayerRaster(layerName, mission) {
 }
 
 function getMissionFromRequest(req) {
-  const mission =
+  const fromQuery =
     typeof req.query?.mission === "string" && req.query.mission.trim()
       ? req.query.mission.trim()
       : null;
-  return mission || DEFAULT_MISSION;
+  if (fromQuery) return fromQuery;
+  // The Assistant calls these routes from the map page, whose URL names the
+  // mission (?mission=...), so the Referer is the next best source.
+  try {
+    const ref = req.get && req.get("referer");
+    const fromRef = ref ? new URL(ref).searchParams.get("mission") : null;
+    if (fromRef && fromRef.trim()) return fromRef.trim();
+  } catch (_) {}
+  return process.env.MAIN_MISSION || DEFAULT_MISSION;
 }
 
 function getLiveToolOptions(req) {
@@ -505,12 +577,26 @@ function parseBboxFromQuery(query) {
   return null;
 }
 
+// Optional exact area in a projected CRS (e.g. the on-screen rectangle of a
+// polar map), sent as bbox_crs=EPSG:3413&bbox_proj=xmin,ymin,xmax,ymax.
+function parseProjectedBboxFromQuery(query) {
+  const crs = typeof query.bbox_crs === "string" ? query.bbox_crs.trim() : "";
+  if (!/^EPSG:\d{3,6}$/i.test(crs) || typeof query.bbox_proj !== "string") return null;
+  const v = query.bbox_proj.split(",").map((x) => Number(x));
+  if (v.length !== 4 || !v.every(Number.isFinite) || v[0] >= v[2] || v[1] >= v[3]) return null;
+  return { crs: crs.toUpperCase(), bounds: v };
+}
+
 function runRasterStats(rasterPath, bbox, options = {}) {
   return new Promise((resolve, reject) => {
     const mode = options.mode || "full";
     const args = [RASTER_STATS_SCRIPT, rasterPath, "--mode", mode];
     if (bbox) {
       args.push("--bbox", ...bbox.map((value) => String(value)));
+    }
+    if (options.projected) {
+      args.push("--bbox-crs", options.projected.crs);
+      args.push("--bbox-proj", ...options.projected.bounds.map(String));
     }
     if (mode === "tiled" && typeof options.tileSize === "number") {
       args.push("--tile-size", String(options.tileSize));
@@ -595,7 +681,11 @@ function validateAction(action, req) {
   if (!valid) {
     const errors =
       (validate.errors || [])
-        .map((e) => `${e.instancePath || ""} ${e.message}`)
+        .map((e) =>
+          `${e.instancePath || ""} ${e.message}${
+            e.params?.additionalProperty ? ` ('${e.params.additionalProperty}')` : ""
+          }`,
+        )
         .join("; ") || "validation failed";
     const err = new Error(`${action.tool} args invalid: ${errors}`);
     err.validationErrors = validate.errors || [];
@@ -870,7 +960,7 @@ router.get("/copilot/demo-queries", (req, res) => {
     res.status(200).json({ queries });
   } catch (error) {
     res.status(500).json({
-      error: error?.message || "Failed to load copilot demo queries.",
+      error: error?.message || "Failed to load assistant demo queries.",
     });
   }
 });
@@ -937,7 +1027,11 @@ router.get("/analytics/statistics", async (req, res) => {
     }
 
     const bbox = parseBboxFromQuery(req.query);
-    const layerRecord = await findLayerRaster(layerName, mission);
+    const projected = parseProjectedBboxFromQuery(req.query);
+    const layerRecord = await findLayerRaster(layerName, mission, {
+      start: req.query.time_start || req.query.time || null,
+      end: req.query.time_end || req.query.time || null,
+    });
     if (!layerRecord || !layerRecord.path) {
       // Check if the layer exists but is an external tile service
       const catalog = await buildLayerCatalog(mission);
@@ -970,7 +1064,7 @@ router.get("/analytics/statistics", async (req, res) => {
     const errors = [];
     for (const attempt of attempts) {
       try {
-        stats = await runRasterStats(layerRecord.path, bbox, attempt);
+        stats = await runRasterStats(layerRecord.path, bbox, { ...attempt, projected });
         break;
       } catch (error) {
         errors.push({ mode: attempt.mode, error });
@@ -1073,7 +1167,10 @@ router.get("/analytics/resolve-cog", async (req, res) => {
       return;
     }
 
-    let layerRecord = await findLayerRaster(layerName, mission);
+    let layerRecord = await findLayerRaster(layerName, mission, {
+      start: req.query.time_start || req.query.time || null,
+      end: req.query.time_end || req.query.time || null,
+    });
 
     // If standard resolution fails, try STAC collection directories
     if (!layerRecord || !layerRecord.path) {
@@ -1187,9 +1284,9 @@ router.get("/analytics/difference", async (req, res) => {
 
     // Try to resolve rasters — first via catalog, then by finding a tiff in
     // the layer's STAC collection directory
-    const requestedTime = (req.query.time || "").trim();
+    const mapTime = (req.query.time || "").trim();
 
-    async function resolveRaster(layerName) {
+    async function resolveRaster(layerName, requestedTime = mapTime) {
       // Try STAC collection resolution first (more precise for named layers)
       // then fall back to standard resolution
       // the STAC collection URL, then pick the most recent tiff in that directory
@@ -1220,6 +1317,16 @@ router.get("/analytics/difference", async (req, res) => {
         if (record?.path) return record;
         return null;
       }
+
+      // Ask the STAC API first: it knows each item's date and file, whatever
+      // the directory layout (e.g. Layers/<collection>/YYYY/MM/DD/).
+      // a bare date means that whole day
+      const day = /^\d{4}-\d{2}-\d{2}$/.test(requestedTime);
+      const stacHit = await resolveStacCollectionRaster(stacUrl, {
+        start: requestedTime ? (day ? `${requestedTime}T00:00:00Z` : requestedTime) : null,
+        end: requestedTime ? (day ? `${requestedTime}T23:59:59Z` : requestedTime) : null,
+      });
+      if (stacHit) return { name: layerName, path: stacHit.path, score: 1.0 };
 
       // stacUrl is the collection name, e.g. "forecast-7day-PRED"
       // Look for tiff files in Missions/{mission}/Layers/{stacUrl}/
@@ -1255,8 +1362,8 @@ router.get("/analytics/difference", async (req, res) => {
       return null;
     }
 
-    const recordA = await resolveRaster(layerNameA);
-    const recordB = await resolveRaster(layerNameB);
+    const recordA = await resolveRaster(layerNameA, (req.query.time_a || "").trim() || mapTime);
+    const recordB = await resolveRaster(layerNameB, (req.query.time_b || "").trim() || mapTime);
     if (!recordA?.path) {
       return res.status(404).json({ error: `Cannot find raster for layer '${layerNameA}'.` });
     }
@@ -1265,6 +1372,21 @@ router.get("/analytics/difference", async (req, res) => {
     }
 
     const bbox = parseBboxFromQuery(req.query);
+
+    // Write the difference map next to layer A's data (under Missions/, which
+    // titiler can read), unless the caller only wants numbers (map=0).
+    let mapFile = null;
+    const layersIdx = recordA.path.lastIndexOf(`${path.sep}Layers${path.sep}`);
+    if (req.query.map !== "0" && layersIdx >= 0) {
+      const dir = path.join(recordA.path.slice(0, layersIdx), "Layers", "_copilot");
+      fs.mkdirSync(dir, { recursive: true });
+      const key = require("crypto")
+        .createHash("sha1")
+        .update(`${recordA.path}|${recordB.path}`)
+        .digest("hex")
+        .slice(0, 12);
+      mapFile = path.join(dir, `diff_${key}.tif`);
+    }
 
     // Compute difference using Python
     const result = await new Promise((resolve, reject) => {
@@ -1282,11 +1404,23 @@ except ImportError:
 path_a = sys.argv[1]
 path_b = sys.argv[2]
 bbox_str = sys.argv[3] if len(sys.argv) > 3 else ""
+map_out = sys.argv[4] if len(sys.argv) > 4 else ""
+
+# Summary statistics don't need full resolution, and a pan-Arctic 100 m COG
+# is ~40k px a side (tens of GB as float64). Read from the overviews, capped
+# at MAX_PX on the long side.
+MAX_PX = 6144
+def read_capped(src):
+    f = max(1, int(np.ceil(max(src.width, src.height) / MAX_PX)))
+    h, w = max(1, src.height // f), max(1, src.width // f)
+    data = src.read(1, out_shape=(h, w), resampling=Resampling.nearest).astype(np.float32)
+    transform = src.transform * src.transform.scale(src.width / w, src.height / h)
+    return data, transform
 
 with rasterio.open(path_a) as src_a, rasterio.open(path_b) as src_b:
     # Read data
-    data_a = src_a.read(1).astype(np.float64)
-    data_b = src_b.read(1).astype(np.float64)
+    data_a, transform_a = read_capped(src_a)
+    data_b, transform_b = read_capped(src_b)
 
     nodata_a = src_a.nodata
     nodata_b = src_b.nodata
@@ -1314,14 +1448,14 @@ with rasterio.open(path_a) as src_a, rasterio.open(path_b) as src_b:
         mask_b = mask_b & (data_b != nodata_b)
 
     # Ensure same shape
-    if data_a.shape != data_b.shape:
+    if data_a.shape != data_b.shape or transform_a != transform_b:
         # Resample B to match A
         from rasterio.warp import reproject, Resampling
         data_b_resampled = np.empty_like(data_a)
         reproject(
             data_b, data_b_resampled,
-            src_transform=src_b.transform, src_crs=src_b.crs,
-            dst_transform=src_a.transform, dst_crs=src_a.crs,
+            src_transform=transform_b, src_crs=src_b.crs,
+            dst_transform=transform_a, dst_crs=src_a.crs,
             resampling=Resampling.nearest
         )
         data_b = data_b_resampled
@@ -1352,12 +1486,30 @@ with rasterio.open(path_a) as src_a, rasterio.open(path_b) as src_b:
         "path_a": path_a,
         "path_b": path_b,
     }
+
+    # The difference as a raster the client can draw through titiler (A - B on
+    # A's grid, NaN where either layer has no data). Colour scale: symmetric,
+    # at the 98th percentile of |A - B|.
+    if map_out:
+        result["map_scale"] = float(np.nanpercentile(np.abs(valid_diff), 98))
+        profile = {
+            "driver": "COG", "dtype": "float32", "count": 1, "nodata": float("nan"),
+            "width": diff.shape[1], "height": diff.shape[0],
+            "crs": src_a.crs, "transform": transform_a,
+            "compress": "deflate", "overview_resampling": "nearest",
+        }
+        tmp = map_out + ".tmp.tif"
+        with rasterio.open(tmp, "w", **profile) as dst:
+            dst.write(diff.astype(np.float32), 1)
+        import os
+        os.replace(tmp, map_out)
+        result["map_written"] = True
     print(json.dumps(result))
 `,
         recordA.path,
         recordB.path,
       ];
-      if (bbox) args.push(bbox.join(","));
+      args.push(bbox ? bbox.join(",") : "", mapFile || "");
 
       const child = spawn(PYTHON_EXECUTABLE, args, { cwd: REPO_ROOT });
       let stdout = "";
@@ -1380,6 +1532,16 @@ with rasterio.open(path_a) as src_a, rasterio.open(path_b) as src_b:
     if (result.error) {
       return res.status(422).json({ error: result.error });
     }
+    const fileDate = (p) => {
+      const m = path.basename(p || "").match(/(\d{4})(\d{2})(\d{2})/);
+      return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
+    };
+    result.date_a = fileDate(recordA.path);
+    result.date_b = fileDate(recordB.path);
+    if (mapFile && result.map_written) {
+      result.map_url = "/" + path.relative(REPO_ROOT, mapFile).split(path.sep).join("/");
+    }
+    delete result.map_written;
 
     res.status(200).json(result);
   } catch (error) {

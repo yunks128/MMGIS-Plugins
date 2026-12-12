@@ -48,6 +48,24 @@
             ]
           }
         ]
+      },
+      {
+        "components": [
+          {
+            "field": "variables.exampleQueries",
+            "name": "Example Queries",
+            "description": "Optional. Chips shown under 'Example queries'. Leave empty to generate them from this mission's layers (names, value ranges, units and time support).",
+            "type": "textarray",
+            "width": 6
+          },
+          {
+            "field": "variables.demoQueries",
+            "name": "Demo Queries",
+            "description": "Optional. Ordered prompts the ▶ demo button steps through. Leave empty to build a short tour from this mission's layers.",
+            "type": "textarray",
+            "width": 6
+          }
+        ]
       }
     ]
   },

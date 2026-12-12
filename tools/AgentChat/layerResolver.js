@@ -185,13 +185,17 @@ function buildCandidate(layer, queryNorm, queryTokens) {
         return score > best ? score : best
     }, 0)
 
-    const tier = exactDisplayOrName
+    // A group header only wins when it is named exactly; otherwise a partial
+    // match on a header ("SWOT Sea Ice Motion (trial)") must not beat real layers.
+    const isHeader = (layer.type || layer.config?.type) === 'header'
+    const baseTier = exactDisplayOrName
         ? 4
         : exactAlias
           ? 3
           : containsAllTokens
             ? 2
             : 1
+    const tier = isHeader && baseTier < 4 ? Math.max(0, baseTier - 1) : baseTier
 
     const totalScore = tier * 100 + fuzzy
 
@@ -248,8 +252,14 @@ export function resolveLayerSelection({
 
     const ranked = layers
         .map((layer) => buildCandidate(layer, scoringQueryNorm, queryTokens))
-        .filter((candidate) =>
-            layerSatisfiesDomain(candidate.domainNorm, constraints)
+        // Words from the user's sentence narrow the field, but never knock out
+        // a layer the model named exactly: "Concentration" is still the layer
+        // to use when the user said "sea ice concentration" and its own name
+        // and source ID don't spell out "sea ice".
+        .filter(
+            (candidate) =>
+                candidate.tier >= 3 ||
+                layerSatisfiesDomain(candidate.domainNorm, constraints)
         )
         .sort((a, b) => b.totalScore - a.totalScore)
 

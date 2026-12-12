@@ -47,6 +47,55 @@ import {
     calculateLocalThresholdMask,
     logLocalAnalyticsEvent,
 } from './localAnalytics'
+import { viewportLatLngBounds } from '@basics/Layers_/capture/LayerCapturer'
+
+// "Current view" as an analysis area. `bbox` stays the lon/lat envelope for
+// callers that need degrees, but in a polar projection that envelope (taken
+// back into the map CRS) covers several times what is on screen. So the area
+// also carries the viewport rectangle in the map's own CRS, which the
+// analytics backend uses when present, and `isView` tells drawAreaHighlight
+// not to draw or refit: the whole screen is the area.
+function currentViewArea(map, label) {
+    const b = viewportLatLngBounds(map)
+    const bbox = [b.minx, b.miny, b.maxx, b.maxy]
+    const crs = map.options?.crs
+    const code = crs?.code
+    if (code && code !== 'EPSG:3857' && code !== 'EPSG:4326' && crs.project) {
+        const s = map.getSize()
+        const xs = []
+        const ys = []
+        for (const p of [[0, 0], [s.x, 0], [s.x, s.y], [0, s.y]]) {
+            const q = crs.project(map.containerPointToLatLng(p))
+            xs.push(q.x)
+            ys.push(q.y)
+        }
+        const v = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+        // travels with the array so every analytics request picks it up
+        if (v.every(Number.isFinite)) bbox.view = { crs: code, bounds: v }
+    }
+    return { label: label || 'current map view', bbox, isView: true }
+}
+
+function describeArea(area) {
+    const v = area.bbox?.view
+    if (v) {
+        const [x0, y0, x1, y1] = v.bounds
+        const km = (d) => Math.round(Math.abs(d) / 1000).toLocaleString()
+        return `${area.label}, exactly as on screen (${km(x1 - x0)} × ${km(y1 - y0)} km in ${v.crs})`
+    }
+    return `${area.label} (bbox ${area.bbox.map((x) => x.toFixed(4)).join(', ')})`
+}
+
+function setBboxParams(params, bbox) {
+    params.set('lon_min', bbox[0])
+    params.set('lat_min', bbox[1])
+    params.set('lon_max', bbox[2])
+    params.set('lat_max', bbox[3])
+    if (bbox.view) {
+        params.set('bbox_crs', bbox.view.crs)
+        params.set('bbox_proj', bbox.view.bounds.join(','))
+    }
+}
 
 const AREA_PRESETS = {
     'beaufort sea': {
@@ -377,10 +426,7 @@ async function fetchAnalyticsStatistics(
         bbox.length === 4 &&
         bbox.every((value) => Number.isFinite(value))
     ) {
-        params.set('lon_min', bbox[0])
-        params.set('lat_min', bbox[1])
-        params.set('lon_max', bbox[2])
-        params.set('lat_max', bbox[3])
+        setBboxParams(params, bbox)
     }
     if (timeRange && typeof timeRange === 'object') {
         if (timeRange.start) params.set('time_start', timeRange.start)
@@ -724,6 +770,7 @@ function ensureOverlayGroup(key) {
 function drawAreaHighlight(area, key, options = {}) {
     const map = ensureMap()
     const group = ensureOverlayGroup(key)
+    if (area.isView) return { group, bounds: map.getBounds() }
     const bounds = window.L.latLngBounds(
         window.L.latLng(area.bbox[1], area.bbox[0]),
         window.L.latLng(area.bbox[3], area.bbox[2])
@@ -782,16 +829,7 @@ function resolveArea(name) {
     }
     const map = window.mmgisAPI?.map
     if (map) {
-        const bounds = map.getBounds()
-        return {
-            label: name || 'current map view',
-            bbox: [
-                bounds.getWest(),
-                bounds.getSouth(),
-                bounds.getEast(),
-                bounds.getNorth(),
-            ],
-        }
+        return currentViewArea(map, name)
     }
     return null
 }
@@ -833,10 +871,20 @@ function getLayerTimeTokens(layerMatch, payload = {}) {
     const liveOptions = layerMatch?.layer?.liveInstance?.options || {}
     const safe = (value) =>
         typeof value === 'string' && value.trim().length ? value.trim() : null
+    // Time-enabled layers follow the app's time window when the layer instance
+    // doesn't carry its own (e.g. STAC-collection tiles put it in the URL).
+    const api = window.mmgisAPI || {}
+    const timeEnabled = layerMatch?.layer?.config?.time?.enabled === true
+    const globalStart = timeEnabled ? safe(api.getStartTime?.()) : null
+    const globalEnd = timeEnabled ? safe(api.getEndTime?.()) : null
     return {
-        time: safe(payload?.time || payload?.time_end || liveOptions.time),
-        startTime: safe(payload?.time_start || liveOptions.starttime),
-        endTime: safe(payload?.time_end || liveOptions.endtime),
+        time: safe(
+            payload?.time || payload?.time_end || liveOptions.time || globalEnd
+        ),
+        startTime: safe(
+            payload?.time_start || liveOptions.starttime || globalStart
+        ),
+        endTime: safe(payload?.time_end || liveOptions.endtime || globalEnd),
     }
 }
 
@@ -1524,9 +1572,7 @@ export async function render_layer_mean(_ctx, payload) {
         )
     }
     lines.push(
-        `Confirmed area: ${area.label} (bbox ${area.bbox
-            .map((v) => v.toFixed(4))
-            .join(', ')})`
+        `Confirmed area: ${describeArea(area)}`
     )
     lines.push(
         `Mean: ${stats.mean.toFixed(4)} (std ${
@@ -1600,9 +1646,7 @@ export async function render_local_calculate_mean(_ctx, payload) {
         })
         const lines = [
             `Local mean for ${resolvedLayerName}`,
-            `Confirmed area: ${area.label} (bbox ${area.bbox
-                .map((v) => v.toFixed(4))
-                .join(', ')})`,
+            `Confirmed area: ${describeArea(area)}`,
             `Mean: ${stats.mean.toFixed(4)}`,
             `Standard deviation: ${
                 typeof stats.std === 'number' ? stats.std.toFixed(4) : 'n/a'
@@ -1929,18 +1973,8 @@ export async function render_layer_difference(_ctx, payload) {
         throw new Error('Unable to match the requested layers for difference.')
     }
 
-    // Ensure both layers are visible before comparing
-    const api = window.mmgisAPI
-    if (api && api.toggleLayer) {
-        if (!matchA.layer?.visible) {
-            try { api.toggleLayer(matchA.id || matchA.layer?.name, true) } catch (_) {}
-            appendLine(`Turned on layer: **${matchA.displayName}**`)
-        }
-        if (!matchB.layer?.visible) {
-            try { api.toggleLayer(matchB.id || matchB.layer?.name, true) } catch (_) {}
-            appendLine(`Turned on layer: **${matchB.displayName}**`)
-        }
-    }
+    const timeA = typeof payload?.time_a === 'string' ? payload.time_a.trim() : ''
+    const timeB = typeof payload?.time_b === 'string' ? payload.time_b.trim() : ''
 
     // Get current map time
     let currentTimeStr = ''
@@ -1959,7 +1993,12 @@ export async function render_layer_difference(_ctx, payload) {
     } catch (_) {}
 
     const timeLabel = currentTimeStr ? currentTimeStr.split('T')[0] : 'latest available'
-    appendLine(`Computing pixel-by-pixel difference for **${timeLabel}**: **${matchA.displayName}** minus **${matchB.displayName}**...`)
+    const sameLayer = matchA.displayName === matchB.displayName
+    if (sameLayer && (timeA || timeB)) {
+        appendLine(`Mapping how ${matchA.displayName} changed: ${timeA || timeLabel} minus ${timeB || timeLabel}…`)
+    } else {
+        appendLine(`Computing the difference for ${timeLabel}: ${matchA.displayName} minus ${matchB.displayName}…`)
+    }
 
     // Use the backend analytics/difference endpoint which works with actual tiff files
     try {
@@ -1967,7 +2006,10 @@ export async function render_layer_difference(_ctx, payload) {
         const pathname = (window.location.pathname || '').replace(/\/$/g, '')
         const nameA = encodeURIComponent(matchA.displayName || matchA.layer?.name || layerA)
         const nameB = encodeURIComponent(matchB.displayName || matchB.layer?.name || layerB)
-        const timeParam = currentTimeStr ? `&time=${encodeURIComponent(currentTimeStr)}` : ''
+        const timeParam =
+            (currentTimeStr ? `&time=${encodeURIComponent(currentTimeStr)}` : '') +
+            (timeA ? `&time_a=${encodeURIComponent(timeA)}` : '') +
+            (timeB ? `&time_b=${encodeURIComponent(timeB)}` : '')
         const url = `${origin}${pathname}/api/agent/analytics/difference?layer_a=${nameA}&layer_b=${nameB}${timeParam}`
 
         const res = await fetch(url)
@@ -1977,43 +2019,130 @@ export async function render_layer_difference(_ctx, payload) {
             throw new Error(data.error || `Server returned ${res.status}`)
         }
 
-        // Display results
-        const lines = []
-        lines.push(`\n**Difference: ${matchA.displayName} - ${matchB.displayName}**`)
-        lines.push(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`)
-
-        const scale = (data.mean_a != null && data.mean_a <= 1.0) ? 100 : 1
-        const unit = scale === 100 ? '%' : ''
-
-        if (data.mean_a != null) lines.push(`**${matchA.displayName}** mean: ${(data.mean_a * scale).toFixed(1)}${unit}`)
-        if (data.mean_b != null) lines.push(`**${matchB.displayName}** mean: ${(data.mean_b * scale).toFixed(1)}${unit}`)
-        lines.push('')
-        lines.push(`**Difference Statistics:**`)
-        lines.push(`Mean: ${(data.mean * scale).toFixed(2)}${unit}`)
-        lines.push(`Std Dev: ${(data.std * scale).toFixed(2)}${unit}`)
-        lines.push(`Min: ${(data.min * scale).toFixed(2)}${unit}, Max: ${(data.max * scale).toFixed(2)}${unit}`)
-        lines.push(`Median: ${(data.median * scale).toFixed(2)}${unit}`)
-        lines.push(`25th percentile: ${(data.q25 * scale).toFixed(2)}${unit}`)
-        lines.push(`75th percentile: ${(data.q75 * scale).toFixed(2)}${unit}`)
-        lines.push('')
-        lines.push(`Valid pixels: ${data.valid_count?.toLocaleString()} / ${data.total_count?.toLocaleString()}`)
-
-        // Interpretation
-        lines.push('')
-        const absMean = Math.abs(data.mean * scale)
-        if (absMean < 1) {
-            lines.push('The two datasets show good agreement (mean difference < 1' + unit + ')')
-        } else if (data.mean > 0) {
-            lines.push(`Prediction is ${absMean.toFixed(1)}${unit} higher than ground truth on average`)
-        } else {
-            lines.push(`Ground truth is ${absMean.toFixed(1)}${unit} higher than prediction on average`)
+        // Units come from the layers' own config; values are shown as stored.
+        const unitsA = (matchA.layer?.config?.cogUnits || '').trim()
+        const unitsB = (matchB.layer?.config?.cogUnits || '').trim()
+        const unit = unitsA && unitsA === unitsB ? unitsA : ''
+        const fmt = (v) => {
+            if (v == null || !Number.isFinite(v)) return 'n/a'
+            const abs = Math.abs(v)
+            const text =
+                abs !== 0 && (abs < 0.01 || abs >= 10000)
+                    ? v.toExponential(2)
+                    : Number(v.toPrecision(2)).toString()
+            if (!unit) return text
+            return unit === '%' || unit.startsWith('°') ? `${text}${unit}` : `${text} ${unit}`
         }
 
+        // Name each side by layer, or by date when one layer is compared with itself.
+        const change = matchA.displayName === matchB.displayName && data.date_a && data.date_b
+        const labelA = change ? data.date_a : matchA.displayName
+        const labelB = change ? data.date_b : matchB.displayName
+        const lines = []
+        if (data.map_url && Number.isFinite(data.map_scale) && data.map_scale > 0) {
+            drawDifferenceMap(data, matchA, matchB)
+            if (change) {
+                lines.push(`Change map: ${matchA.displayName}, ${labelA} − ${labelB}`)
+                lines.push(`🟥 red: increased · 🟦 blue: decreased · white: little change`)
+            } else {
+                lines.push(`Difference map: ${labelA} − ${labelB}`)
+                lines.push(`🟥 red: ${labelA} is higher · 🟦 blue: it is lower · white: they agree`)
+            }
+            lines.push(`Colour scale: ±${fmt(data.map_scale)}. Areas without data in both layers are left empty.`)
+            lines.push(
+                change
+                    ? `On average it ${data.mean > 0 ? 'rose' : 'fell'} by ${fmt(Math.abs(data.mean))}.`
+                    : `Overall, ${labelA} is ${fmt(Math.abs(data.mean))} ${
+                          data.mean > 0 ? 'higher' : 'lower'
+                      } on average (${data.valid_count?.toLocaleString()} overlapping pixels).`
+            )
+        } else {
+            lines.push(`Difference: ${matchA.displayName} − ${matchB.displayName}`)
+            lines.push(`Mean ${fmt(data.mean)}, std ${fmt(data.std)}, range ${fmt(data.min)} to ${fmt(data.max)}`)
+            lines.push(`Overlapping pixels: ${data.valid_count?.toLocaleString()}`)
+        }
         appendLine(lines.join('\n'))
     } catch (error) {
         console.error('Layer difference failed:', error)
         appendLine(`Failed to compute difference: ${error.message}`)
     }
+}
+
+// Draw a server-written difference raster (A − B, NaN = no data) through
+// titiler with a diverging colormap centred on zero. The two source layers are
+// switched off so the map shows only the difference.
+// Resolve once a Leaflet tile layer has drawn every tile in view (or after
+// maxMs), plus the tile fade-in. Swapping layers only after this avoids a
+// blank map between the old layer going off and the new one arriving.
+function whenTilesDrawn(layer, maxMs = 8000) {
+    return new Promise((resolve) => {
+        let done = false
+        const finish = () => {
+            if (done) return
+            done = true
+            clearTimeout(timer)
+            try { layer.off('load', onLoad) } catch (_) {}
+            setTimeout(resolve, 250)
+        }
+        const onLoad = () => finish()
+        const timer = setTimeout(finish, maxMs)
+        try {
+            layer.on('load', onLoad)
+            if (typeof layer.isLoading === 'function' && layer._map && !layer.isLoading()) {
+                // already drawn (e.g. cached) – 'load' may have fired before we listened
+                setTimeout(() => { if (!layer.isLoading()) finish() }, 50)
+            }
+        } catch (_) {
+            finish()
+        }
+    })
+}
+
+function drawDifferenceMap(data, matchA, matchB) {
+    const map = ensureMap()
+    const store = getHighlightStore()
+    if (store.differenceTile) {
+        try { store.differenceTile.remove() } catch (_) {}
+    }
+    const cfg = matchA.layer?.config || {}
+    const tms = String(cfg.tileMatrixSet || 'WebMercatorQuad')
+    const base = `${window.location.origin}${(window.location.pathname || '').replace(/\/$/g, '')}`
+    const s = data.map_scale
+    const params = new URLSearchParams()
+    params.set('url', data.map_url)
+    params.set('rescale', `${-s},${s}`)
+    params.set('colormap_name', 'rdbu_r')
+    params.set('nodata', 'nan')
+    params.set('resampling', 'nearest')
+    store.differenceTile = window.L.tileLayer(
+        `${base}/titiler/cog/tiles/${tms}/{z}/{x}/{y}.png?${params.toString()}`,
+        {
+            opacity: 1,
+            interactive: false,
+            pane: 'overlayPane',
+            zIndex: 660,
+            tms: tms.toLowerCase().includes('tms') || cfg.tileformat === 'tms' || cfg.tms === true,
+        }
+    )
+    const tile = store.differenceTile
+    tile.addTo(map)
+    // Hide the sources (and any earlier highlight) only once the map has
+    // drawn, so the screen never goes blank in between.
+    whenTilesDrawn(tile).then(() => {
+        if (store.differenceTile !== tile) return
+        const api = window.mmgisAPI
+        for (const m of [matchA, matchB]) {
+            const name = m.id || m.layer?.name
+            if (name && api?.toggleLayer && L_.layers.on[name]) {
+                try { api.toggleLayer(name, false) } catch (_) {}
+            }
+        }
+        if (store.highlightTile) {
+            try { store.highlightTile.remove() } catch (_) {}
+            store.highlightTile = null
+            store.highlightHidLayer = null
+        }
+    })
 }
 
 function renderSimulatedDifference(matchA, matchB, area) {
@@ -2279,13 +2408,15 @@ export async function render_threshold_highlight(_ctx, payload) {
     params.set('rescale', '0,1')
     params.set(
         'colormap',
-        JSON.stringify({ '0': [0, 0, 0, 0], '255': [255, 255, 0, 255] })
+        // solid, saturated colour; the source layer is switched off below so
+        // only the matching area shows
+        JSON.stringify({ '0': [0, 0, 0, 0], '255': [255, 214, 0, 255] })
     )
 
     store.highlightTile = window.L.tileLayer(
         `${baseRoot}/titiler/cog/tiles/${tileMatrixStr}/{z}/{x}/{y}.png?${params.toString()}`,
         {
-            opacity: 0.6,
+            opacity: 1,
             interactive: false,
             pane: 'overlayPane',
             zIndex: 650,
@@ -2297,11 +2428,24 @@ export async function render_threshold_highlight(_ctx, payload) {
         }
     )
     store.highlightTile.addTo(map)
+    // Show only what passes the threshold: hide the source layer until the
+    // highlight is cleared (highlight_clear turns it back on). Wait for the
+    // highlight to draw first so the map doesn't go blank in between.
+    await whenTilesDrawn(store.highlightTile)
+    if (window.mmgisAPI?.toggleLayer && L_.layers.on[target.name]) {
+        try {
+            await window.mmgisAPI.toggleLayer(target.name, false)
+            store.highlightHidLayer = target.name
+        } catch (_) {}
+    }
 
     const nameText = `Highlight: ${variable} ${op} ${payload?.value}${
         payload?.unit ? ' ' + payload.unit : ''
     }`
-    appendLine(`${nameText} on ${layerName}`)
+    appendLine(
+        `${nameText} on ${layerName}. Showing only those areas` +
+            (store.highlightHidLayer ? `; ${layerName} is hidden until you clear the highlight.` : '.')
+    )
 }
 
 export async function highlight_toggle() {
@@ -2322,6 +2466,15 @@ export async function highlight_clear() {
     const tile = store.highlightTile
     if (tile && typeof tile.remove === 'function') {
         try {
+            // Bring the source layer back first, then drop the highlight once
+            // it has drawn, so there's no blank frame.
+            if (store.highlightHidLayer && window.mmgisAPI?.toggleLayer) {
+                const name = store.highlightHidLayer
+                try { await window.mmgisAPI.toggleLayer(name, true) } catch (_) {}
+                const src = window.L_?.layers?.layer?.[name]
+                if (src && typeof src.on === 'function') await whenTilesDrawn(src)
+                store.highlightHidLayer = null
+            }
             tile.remove()
             store.highlightTile = null
             appendLine('Cleared highlight overlay.')
