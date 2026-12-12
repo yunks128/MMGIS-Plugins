@@ -225,7 +225,8 @@ export function buildDemoQueries({ layers = [], overrides } = {}) {
                     `Highlight areas where ${main.label} exceeds ${formatValue(
                         t,
                         main.units
-                    )}`
+                    )}`,
+                    'Clear the highlight'
                 )
         }
     }

@@ -31,6 +31,8 @@ const HISTORY_KEY = 'mmgis.agent.chat.history.v1'
 const CONVERSATION_ID_KEY = 'mmgis.agent.chat.conversationId'
 const TRACE_PREF_KEY = 'mmgis.agent.chat.showDebug'
 const DEMO_INDEX_KEY = 'mmgis_copilot_demo_index'
+// How long the ▶ tour leaves each answer up: longer answers stay longer.
+const DEMO_DWELL_MS = { min: 6000, max: 16000, base: 4000, perChar: 25 }
 const OVERLAY_ID = 'mmgis-agentchat-overlay'
 const PANEL_ID = 'mmgis-agentchat-panel'
 const COPILOT_SUGGESTION_CHIP_RANGE = { min: 5, max: 8 }
@@ -40,6 +42,8 @@ const LOCAL_REGION_VIEWS = {
     'beaufort sea': { lat: 73.5, lon: -146, zoom: 5 },
     'chukchi sea': { lat: 70.5, lon: -166, zoom: 5 },
     'arctic ocean': { lat: 78.5, lon: -150, zoom: 3 },
+    'whole arctic': { lat: 87, lon: -135, zoom: 2 },
+    'north of greenland': { lat: 86, lon: -60, zoom: 3 },
 }
 
 // Example queries are generated from the loaded mission's layers (see
@@ -135,6 +139,9 @@ function interfaceWithMMGIS() {
         layerVisibilityListener: null,
         demoQueries: [],
         demoIndex: 0,
+        demoPlaying: false,
+        demoRun: 0,
+        demoWake: null,
         lastUserQuery: '',
         conversationId: loadConversationId(),
     }
@@ -551,7 +558,7 @@ function interfaceWithMMGIS() {
             <div class="ac-avatar"><i class="mdi mdi-robot-outline mdi-18px"></i></div>
             <div class="ac-title-wrap">
               <div id="agentchat-title" class="ac-title">MMGIS Assistant</div>
-              <div class="ac-subtitle">Ask questions, control layers, explore docs.</div>
+              <div id="agentChatSubtitle" class="ac-subtitle" aria-live="polite">Ask questions, control layers, explore docs.</div>
             </div>
           </div>
           <div class="ac-header-actions">
@@ -559,8 +566,8 @@ function interfaceWithMMGIS() {
               id="agentChatDemoPlay"
               type="button"
               class="ac-icon-btn"
-              title="Run demo query"
-              aria-label="Run demo query"
+              title="Play the guided tour"
+              aria-label="Play the guided tour"
             >
               <span class="ac-play-glyph" aria-hidden="true">►</span>
             </button>
@@ -669,7 +676,14 @@ function interfaceWithMMGIS() {
         state.lastInputHadText = hasText
     }
 
+    // ▶ plays the tour: each prompt is sent, answered and left up long enough
+    // to read, then the next one goes. The same button pauses, and playing
+    // again resumes at the next step. Asking your own question also pauses.
     async function onDemoPlayClick() {
+        if (state.demoPlaying) {
+            stopDemo()
+            return
+        }
         if (
             state.isThinking ||
             !state.inputEl ||
@@ -681,19 +695,63 @@ function interfaceWithMMGIS() {
             Array.isArray(state.demoQueries) && state.demoQueries.length
                 ? state.demoQueries
                 : getDemoQueries()
-        const currentIndex = clampDemoIndex(state.demoIndex, queries.length)
-        const query = queries[currentIndex]
-        if (!query) return
+        if (!queries.length) return
 
-        state.inputEl.value = query
-        state.inputEl.focus()
-        state.demoIndex = (currentIndex + 1) % queries.length
-        saveDemoIndex(state.demoIndex)
-        syncHeaderActionStates()
+        const run = ++state.demoRun
+        const isCurrent = () =>
+            state.demoPlaying &&
+            state.demoRun === run &&
+            document.getElementById(PANEL_ID)
+        state.demoPlaying = true
 
-        onSend({ preventDefault() {} }).catch((err) =>
+        try {
+            let i = clampDemoIndex(state.demoIndex, queries.length)
+            for (; i < queries.length; i++) {
+                state.demoIndex = i
+                syncHeaderActionStates()
+                state.inputEl.value = queries[i]
+                await onSend({ preventDefault() {}, fromDemo: true })
+                // This step is done even if it was paused while answering.
+                if (state.demoRun !== run) return
+                state.demoIndex = (i + 1) % queries.length
+                saveDemoIndex(state.demoIndex)
+                if (!isCurrent()) return
+                if (i < queries.length - 1) await demoDwell()
+                if (!isCurrent()) return
+            }
+        } catch (err) {
             console.error('AgentChat demo query failed', err)
+        } finally {
+            if (state.demoRun === run) stopDemo()
+        }
+    }
+
+    function demoDwell() {
+        const last = state.history[state.history.length - 1]
+        const length =
+            String(last?.reply || last?.text || '').length +
+            (last?.notes || []).join('').length
+        const ms = Math.min(
+            DEMO_DWELL_MS.max,
+            Math.max(
+                DEMO_DWELL_MS.min,
+                DEMO_DWELL_MS.base + length * DEMO_DWELL_MS.perChar
+            )
         )
+        return new Promise((resolve) => {
+            const timer = setTimeout(resolve, ms)
+            state.demoWake = () => {
+                clearTimeout(timer)
+                resolve()
+            }
+        })
+    }
+
+    function stopDemo() {
+        state.demoPlaying = false
+        state.demoWake?.()
+        state.demoWake = null
+        syncHeaderActionStates()
     }
 
     function onTranscriptClick(event) {
@@ -758,6 +816,18 @@ function interfaceWithMMGIS() {
     async function tryHandleLocalCommand(message) {
         const overview = detectMmgisOverviewIntent(message)
         if (overview) return handleMmgisOverviewIntent()
+
+        // Highlights and difference maps are drawn here, not by the server, so
+        // clearing them needs no model call.
+        if (
+            /^(?:please\s+)?(?:clear|remove|hide)\s+(?:the\s+|this\s+)?(?:temporary\s+)?(?:highlight|(?:difference|change)\s+map)(?:\s+overlay)?[.!]?$/i.test(
+                message.trim()
+            )
+        )
+            return {
+                reply: 'Clearing it and bringing back the layers underneath.',
+                actions: [{ tool: 'highlight_clear', args: {} }],
+            }
 
         const zoomIntent = detectZoomRegionIntent(message)
         if (zoomIntent) {
@@ -896,6 +966,7 @@ function interfaceWithMMGIS() {
         if (state.isThinking || input.hasAttribute('disabled')) return
         const msg = (input.value || '').toString().trim()
         if (!msg) return
+        if (state.demoPlaying && !e.fromDemo) stopDemo()
 
         pushMessage({
             id: uid(),
@@ -928,10 +999,11 @@ function interfaceWithMMGIS() {
                     text: handledLocally.reply || '',
                     reply: handledLocally.reply || '',
                     citations: [],
-                    actions: [],
+                    actions: handledLocally.actions || [],
                     timestamp: new Date().toISOString(),
                 }
                 pushMessage(entry)
+                if (entry.actions.length) await exec(entry.actions, entry)
                 scrollTranscript()
                 return
             }
@@ -940,7 +1012,7 @@ function interfaceWithMMGIS() {
                 id: uid(),
                 role: 'assistant',
                 text: res?.text || '',
-                reply: res?.reply || res?.text || '',
+                reply: readableReply(res),
                 citations: Array.isArray(res?.citations) ? res.citations : [],
                 actions: Array.isArray(res?.actions) ? res.actions : [],
                 debug: res?.debug || {},
@@ -969,6 +1041,13 @@ function interfaceWithMMGIS() {
             input.removeAttribute('disabled')
             input.focus()
         }
+    }
+
+    // Models sometimes answer with only the action plan and no sentence; the
+    // action's own output says the rest, so don't show the raw JSON.
+    function readableReply(res) {
+        const reply = res?.reply || res?.text || ''
+        return /^\s*\{\s*"actions"\s*:/.test(reply) ? 'Here you go:' : reply
     }
 
     async function callAgent(message) {
@@ -1357,10 +1436,28 @@ function interfaceWithMMGIS() {
     function syncHeaderActionStates() {
         const demoBtn = document.getElementById('agentChatDemoPlay')
         if (!demoBtn) return
-        const disabled =
-            state.isThinking ||
-            !Array.isArray(state.demoQueries) ||
-            state.demoQueries.length === 0
+        const playing = state.demoPlaying
+        const total = Array.isArray(state.demoQueries)
+            ? state.demoQueries.length
+            : 0
+        // Pausing must work while an answer is on its way.
+        const disabled = !playing && (state.isThinking || total === 0)
+        const label = playing
+            ? 'Pause the guided tour'
+            : state.demoIndex > 0
+            ? `Resume the guided tour (step ${state.demoIndex + 1} of ${total})`
+            : 'Play the guided tour'
+        demoBtn.title = label
+        demoBtn.setAttribute('aria-label', label)
+        const glyph = demoBtn.querySelector('.ac-play-glyph')
+        if (glyph) glyph.innerHTML = playing
+            ? '<i class="mdi mdi-pause mdi-18px"></i>'
+            : '►'
+        const subtitle = document.getElementById('agentChatSubtitle')
+        if (subtitle)
+            subtitle.textContent = playing
+                ? `Guided tour: step ${state.demoIndex + 1} of ${total}`
+                : 'Ask questions, control layers, explore docs.'
         if (disabled) demoBtn.setAttribute('disabled', '')
         else demoBtn.removeAttribute('disabled')
     }
@@ -1794,6 +1891,8 @@ function interfaceWithMMGIS() {
     }
 
     function buildAgentContext() {
+        // The index caches which layers are on; re-read it for every question.
+        refreshLayerIndex()
         const layers = collectLayers()
         if (!layers.length) return null
         const hints = layers.map((layer) => {
@@ -1862,6 +1961,10 @@ function interfaceWithMMGIS() {
             if (!visible[id]) continue
             if (String(id) === String(targetId)) continue
             const cfg = configs[id] || {}
+            if (cfg.type === 'header') continue
+            // Asked for by name in the same request: not a conflict.
+            const ownName = normalizeName(cfg.display_name || cfg.name || '')
+            if (ownName && normalizedQuery.includes(ownName)) continue
             const haystack = normalizeName(
                 [
                     cfg.display_name,
@@ -2118,12 +2221,15 @@ function interfaceWithMMGIS() {
         } catch {}
     }
     function clearConversation() {
+        state.demoRun++
+        stopDemo()
         state.history = []
         state.conversationId = null
         saveConversationId(null)
         state.welcomeSuggestions = null
         state.demoIndex = 0
         saveDemoIndex(state.demoIndex)
+        syncHeaderActionStates()
         saveHistory()
         if (!state.inputEl || !state.inputEl.value.trim()) {
             state.lastInputHadText = false
@@ -2295,7 +2401,9 @@ function interfaceWithMMGIS() {
                     url
                 )}" target="_blank" rel="noopener">${html(url)}</a>`
         )
-        return withUrls.replace(/\n/g, '<br>')
+        return withUrls
+            .replace(/\*\*(?=\S)([^*\n]+?)\*\*/g, '<strong>$1</strong>')
+            .replace(/\n/g, '<br>')
     }
 
     // ————— Assets/Styles removed ————————————————————————————————————————
@@ -2308,6 +2416,7 @@ function interfaceWithMMGIS() {
     // ————— Teardown ————————————————————————————————————————————————
 
     function cleanup() {
+        stopDemo()
         try {
             if (state.layerVisibilityListener) {
                 document.removeEventListener(

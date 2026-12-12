@@ -61,7 +61,7 @@
           {
             "field": "variables.demoQueries",
             "name": "Demo Queries",
-            "description": "Optional. Ordered prompts the ▶ demo button steps through. Leave empty to build a short tour from this mission's layers.",
+            "description": "Optional. Ordered prompts the ▶ demo button plays through, one after another. Leave empty to build a short tour from this mission's layers.",
             "type": "textarray",
             "width": 6
           }

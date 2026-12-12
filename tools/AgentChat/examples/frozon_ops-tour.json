@@ -1,0 +1,31 @@
+{
+  "demoQueries": [
+    "What sea ice data do you have?",
+    "Go to December 5, 2026",
+    "Zoom to the whole Arctic",
+    "Turn off GIBS MODIS True Color and show the OSI SAF ice Type layer",
+    "What is the difference between first-year and multiyear ice?",
+    "Turn off Type and turn on Concentration",
+    "Show statistics for Concentration",
+    "Highlight areas where Concentration is below 50%",
+    "Clear the highlight",
+    "Show the difference in Concentration between December 3 and December 10, 2026",
+    "Clear the difference map",
+    "Turn off Concentration and turn on Ice Drift (animated)",
+    "Zoom to north of Greenland",
+    "Go to December 8, 2026",
+    "Turn off Ice Drift (animated) and turn on Shear Daily 2.5 km",
+    "What does shear tell me about the ice?",
+    "Turn off Shear Daily 2.5 km. Turn on Air Temperature and ECMWF 10m Wind (animated)",
+    "Zoom to the whole Arctic",
+    "Where is it colder than -30 degrees?",
+    "Clear the highlight",
+    "What is the average air temperature in the Beaufort Sea?",
+    "Turn off Air Temperature and ECMWF 10m Wind (animated). Turn on SWOT Freeboard Daily 100 m and ICESat-2 Freeboard Daily (points)",
+    "Zoom to north of Greenland",
+    "How do SWOT and ICESat-2 measure freeboard differently?",
+    "Turn off SWOT Freeboard Daily 100 m and ICESat-2 Freeboard Daily (points). Turn on Sentinel-1 HH Sigma0 Daily 40 m",
+    "Turn off Sentinel-1 HH Sigma0 Daily 40 m and turn on frozon-sfno-sic-forecast",
+    "Zoom to the whole Arctic"
+  ]
+}

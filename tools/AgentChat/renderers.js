@@ -2128,6 +2128,7 @@ function drawDifferenceMap(data, matchA, matchB) {
     tile.addTo(map)
     // Hide the sources (and any earlier highlight) only once the map has
     // drawn, so the screen never goes blank in between.
+    store.differenceHidLayers = store.differenceHidLayers || []
     whenTilesDrawn(tile).then(() => {
         if (store.differenceTile !== tile) return
         const api = window.mmgisAPI
@@ -2135,6 +2136,7 @@ function drawDifferenceMap(data, matchA, matchB) {
             const name = m.id || m.layer?.name
             if (name && api?.toggleLayer && L_.layers.on[name]) {
                 try { api.toggleLayer(name, false) } catch (_) {}
+                store.differenceHidLayers.push(name)
             }
         }
         if (store.highlightTile) {
@@ -2464,6 +2466,18 @@ export async function highlight_toggle() {
 export async function highlight_clear() {
     const store = getHighlightStore()
     const tile = store.highlightTile
+    if (store.differenceTile) {
+        const names = store.differenceHidLayers || []
+        store.differenceHidLayers = []
+        for (const name of names) {
+            if (L_.layers.on[name]) continue
+            try { await window.mmgisAPI?.toggleLayer?.(name, true) } catch (_) {}
+        }
+        try { store.differenceTile.remove() } catch (_) {}
+        store.differenceTile = null
+        appendLine('Cleared the difference map.')
+        if (!tile) return
+    }
     if (tile && typeof tile.remove === 'function') {
         try {
             // Bring the source layer back first, then drop the highlight once
@@ -3350,6 +3364,15 @@ if (typeof window !== 'undefined') {
     setTimeout(installVesselClickTrackHandler, 3000)
 }
 
+// These tools only ever produced placeholder numbers, so they are switched off
+// until they read real data. Kept here so a stray call says so instead of
+// showing invented results.
+function notAvailable(what) {
+    return async () => {
+        appendLine(`${what} is not available yet.`.replace('sections is', 'sections are'))
+    }
+}
+
 export const RENDERERS = {
     layers_line: render_layers_line,
     list_analyzable_layers: list_analyzable_layers,
@@ -3374,14 +3397,14 @@ export const RENDERERS = {
     highlight_opacity,
     layer_difference: render_layer_difference,
     layer_summary: render_layer_summary,
-    anomaly_detection: render_anomaly_detection,
+    anomaly_detection: notAvailable('Anomaly detection'),
     multilayer_statistics: render_multilayer_statistics,
     temporal_trends: render_temporal_trends,
     spatial_statistics: render_spatial_statistics,
     change_detection: render_change_detection,
     time_series_animation: render_time_series_animation,
-    cross_section: render_cross_section,
-    data_export: render_data_export,
+    cross_section: notAvailable('Cross sections'),
+    data_export: notAvailable('Data export'),
     opacity: set_opacity,
     toggle: toggle_visibility,
 }
@@ -3395,14 +3418,14 @@ RENDERERS.render_layer_mean = render_layer_mean
 RENDERERS.render_contour_overlay = render_contour_overlay
 RENDERERS.render_layer_difference = render_layer_difference
 RENDERERS.render_layer_summary = render_layer_summary
-RENDERERS.render_anomaly_detection = render_anomaly_detection
+RENDERERS.render_anomaly_detection = RENDERERS.anomaly_detection
 RENDERERS.render_multilayer_statistics = render_multilayer_statistics
 RENDERERS.render_temporal_trends = render_temporal_trends
 RENDERERS.render_spatial_statistics = render_spatial_statistics
 RENDERERS.render_change_detection = render_change_detection
 RENDERERS.render_time_series_animation = render_time_series_animation
-RENDERERS.render_cross_section = render_cross_section
-RENDERERS.render_data_export = render_data_export
+RENDERERS.render_cross_section = RENDERERS.cross_section
+RENDERERS.render_data_export = RENDERERS.data_export
 RENDERERS.render_set_visible_layers_time = set_visible_layers_time
 RENDERERS.render_opacity = set_opacity
 RENDERERS.render_toggle = toggle_visibility
