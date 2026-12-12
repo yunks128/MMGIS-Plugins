@@ -109,7 +109,7 @@ function buildPrompt(message, context = {}, toolOptions = {}) {
   const layerCatalog = formatLayerCatalog(context.layerHints);
   const layerSummaries = formatLayerSummaries(context.layerSummaries);
   const promptParts = [
-    "You are the MMGIS Copilot assisting users inside the MMGIS web app.",
+    "You are the MMGIS Assistant assisting users inside the MMGIS web app.",
     "Available tools:",
     toolDescriptions || "- (none)",
   ];
@@ -132,7 +132,7 @@ function buildPrompt(message, context = {}, toolOptions = {}) {
     "- Use actions for map-centric requests (layer visibility, opacity, zoom, etc.).",
     "- Normalize typos or paraphrasing to identify the correct tool and layer.",
     "- Resolve layer names using the catalog above; prefer exact display_name matches when possible.",
-    "- When a layer match is inferred (no exact match), confirm with the user first: respond with actions:[] and a clarifying reply that cites the resolved layer.",
+    "- When a layer name has no exact match but only one catalog layer plausibly fits (e.g. 'sea ice concentration' -> 'Concentration'), use that layer without asking and name it in the reply. Only when two or more catalog layers fit equally well, or none does, respond with actions:[] and a clarifying reply that names the candidates.",
     "- IMPORTANT: For 'turn off all layers' or 'disable all layers' requests, create multiple toggle_layer actions (one for each visible layer) with visible:false. Do not just list layers.",
     "- For 'current time setting' or 'what time is it' queries: Look at the layer catalog's temporal information. Report the current temporal setting of visible layers based on their data ranges. NEVER use new Date() or system time. If no temporal information is available, state that explicitly.",
     "- For spatial analysis tools (detect_anomalies, spatial_statistics, calculate_layer_mean, etc.) when no specific geographic area is mentioned, use 'current view' as the geographical_area. When no specific layer is mentioned, automatically select the first visible data layer from the catalog.",
@@ -150,6 +150,7 @@ function buildPrompt(message, context = {}, toolOptions = {}) {
     "- For range requests (\"between A and B\"), set operator:\"between\" and supply both bounds via value_min/value_max. For single-sided comparisons, place the numeric threshold in value.",
     "- Convert temporal phrases (\"past week\", \"past month\", \"between <date1> and <date2>\") into explicit ISO timestamps using time_start/time_end so the layer can be filtered before rescaling.",
     "- Comparison/difference intent: When users ask to 'compare', 'difference', 'subtract', or 'prediction vs ground truth', use calculate_layer_difference with the two layer names as layer_a and layer_b. layer_a is the minuend (e.g. prediction), layer_b is the subtrahend (e.g. ground truth). Do NOT include a set_time action unless the user explicitly asks to change the date. 'Current date' or 'for now' means use whatever time is already set on the map — just run calculate_layer_difference without changing the time.",
+    "- Change over time: when users ask how ONE layer changed between two dates (e.g. 'how did Concentration change from Nov 1 to Nov 7'), use calculate_layer_difference with layer_a and layer_b both set to that layer, time_a = the later date and time_b = the earlier date (YYYY-MM-DD).",
     "Tool usage quick reference:",
     '  * List visible layers -> {"actions":[{"tool":"list_layers","args":{}}]}',
     '  * Show analyzable layers -> {"actions":[{"tool":"list_analyzable_layers","args":{}}]}',
@@ -169,6 +170,7 @@ function buildPrompt(message, context = {}, toolOptions = {}) {
     '  * Vessels in heavy ice -> {"actions":[{"tool":"show_vessels_in_high_ice","args":{"threshold":80}}]} (threshold is percent 0-100; optional date YYYYMMDD).',
     '  * Show track of a vessel -> {"actions":[{"tool":"show_vessel_track","args":{"mmsi":"259390000","hours":24}}]} or by name {"actions":[{"tool":"show_vessel_track","args":{"name":"TROMS SIRIUS"}}]}.',
     '  * Difference -> {"actions":[{"tool":"calculate_layer_difference","args":{"layer_a":"Precipitation Rate","layer_b":"Vegetation Index"}}]}',
+    '  * Change over time -> {"actions":[{"tool":"calculate_layer_difference","args":{"layer_a":"Sea Ice","layer_b":"Sea Ice","time_a":"2024-03-08","time_b":"2024-03-01"}}]}',
     "Examples:",
     'User: "Please list layers."\nAssistant: {"actions":[{"tool":"list_layers","args":{}}]}',
     'User: "Turn off all layers."\nAssistant: {"actions":[{"tool":"toggle_layer","args":{"name":"Areas of Interest","visible":false}},{"tool":"toggle_layer","args":{"name":"SWOT freeboard","visible":false}}],"reply":"Turning off all visible layers."}',
@@ -259,7 +261,13 @@ function normalizeActions(actions, toolOptions = {}) {
     if (action.args && typeof action.args !== "object") {
       throw new Error(`Plan action '${action.tool}' has non-object args.`);
     }
-    return { tool: action.tool, args: action.args || {} };
+    const args = { ...(action.args || {}) };
+    // The prompt asks for original_query on some tools and models add it to others,
+    // whose strict schemas would then reject an otherwise valid action.
+    const properties = ((toolOptions.registry?.tools || _defaultToolsList).find((t) => t.name === action.tool) || {})
+      .parameters?.properties;
+    if (properties && !("original_query" in properties)) delete args.original_query;
+    return { tool: action.tool, args };
   });
 }
 
@@ -354,12 +362,33 @@ async function planWithProvider(message, context = {}, { threadId, registry, too
       };
     } catch (error) {
       azureError = error;
-      console.warn(`Azure Agent Service failed: ${error.message}. Falling back to Gemini.`);
+      console.warn(`Azure Agent Service failed: ${error.message}. Falling back to Bedrock/Gemini.`);
       provider = "gemini";
     }
   } else {
-    console.warn(`Azure not configured (missing: ${env.missing.join(", ")}). Using Gemini.`);
+    console.warn(`Azure not configured (missing: ${env.missing.join(", ")}). Trying Bedrock, then Gemini.`);
     provider = "gemini";
+  }
+
+  // Then Amazon Bedrock, if a Bedrock API key is configured
+  const { haveBedrockEnv, planWithBedrock } = require("./bedrockService");
+  let bedrockError = null;
+  if (haveBedrockEnv().ok) {
+    try {
+      const bedrockResult = await planWithBedrock(prompt);
+      return {
+        ...bedrockResult,
+        actions: normalizeActions(bedrockResult.actions, toolOptions),
+        citations: normalizeCitations(bedrockResult.citations),
+        debug: {
+          ...bedrockResult.debug,
+          azureError: azureError ? azureError.message : null,
+        },
+      };
+    } catch (error) {
+      bedrockError = error;
+      console.warn(`Bedrock failed: ${error.message}. Falling back to Gemini.`);
+    }
   }
 
   // Fallback to Gemini
@@ -372,6 +401,7 @@ async function planWithProvider(message, context = {}, { threadId, registry, too
       ...geminiResult.debug,
       provider: "gemini",
       azureError: azureError ? azureError.message : null,
+      bedrockError: bedrockError ? bedrockError.message : null,
     },
   };
 }
@@ -461,10 +491,42 @@ async function* streamWithProvider(message, context = {}, { threadId, registry, 
       azureError = streamError;
     } catch (error) {
       azureError = error;
-      console.warn(`Azure streaming failed: ${error.message}. Falling back to Gemini.`);
+      console.warn(`Azure streaming failed: ${error.message}. Falling back to Bedrock/Gemini.`);
     }
   } else {
-    console.warn(`Azure not configured (missing: ${env.missing.join(", ")}). Using Gemini for streaming.`);
+    console.warn(`Azure not configured (missing: ${env.missing.join(", ")}). Trying Bedrock, then Gemini, for streaming.`);
+  }
+
+  // Then Amazon Bedrock, if a Bedrock API key is configured
+  const { haveBedrockEnv, streamWithBedrock } = require("./bedrockService");
+  if (haveBedrockEnv().ok) {
+    let bedrockFailed = null;
+    const buffered = [];
+    for await (const event of streamWithBedrock(prompt)) {
+      if (event.type === "error") {
+        bedrockFailed = event.data;
+        break;
+      }
+      buffered.push(event);
+    }
+    if (!bedrockFailed) {
+      for (const event of buffered) {
+        if (event.type === "plan") {
+          yield {
+            ...event,
+            data: {
+              ...event.data,
+              actions: normalizeActions(event.data.actions || [], toolOptions),
+              citations: normalizeCitations(event.data.citations),
+            },
+          };
+        } else {
+          yield event;
+        }
+      }
+      return;
+    }
+    console.warn(`Bedrock streaming failed: ${bedrockFailed}. Falling back to Gemini.`);
   }
 
   // Fallback to Gemini streaming
