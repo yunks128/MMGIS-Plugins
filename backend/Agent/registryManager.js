@@ -29,6 +29,15 @@ async function seedFromFile() {
       },
     });
   }
+
+  // A tool dropped from the file must not stay on in a database seeded earlier.
+  const names = new Set((registry.tools || []).map((tool) => tool.name));
+  const seeded = await AgentTool.findAll({
+    where: { source: "file", enabled: true },
+  });
+  for (const tool of seeded) {
+    if (!names.has(tool.name)) await tool.update({ enabled: false });
+  }
 }
 
 async function reloadRegistry(app) {
