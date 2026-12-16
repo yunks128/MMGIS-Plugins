@@ -786,6 +786,13 @@ function drawAreaHighlight(area, key, options = {}) {
     fill.addTo(group)
     if (options.dashArray) fill.setStyle({ dashArray: options.dashArray })
     map.fitBounds(bounds, { padding: [18, 18] })
+    // The box only marks the area that was measured: a lon/lat rectangle,
+    // which looks skewed on a polar map, so take it away again shortly.
+    if (options.keep !== true) {
+        setTimeout(() => {
+            try { group.removeLayer(fill) } catch (_) {}
+        }, options.showMs || 5000)
+    }
     return { group, bounds }
 }
 
@@ -2465,6 +2472,12 @@ export async function highlight_toggle() {
 
 export async function highlight_clear() {
     const store = getHighlightStore()
+    // Area boxes from statistics questions are layer groups in the same store.
+    for (const v of Object.values(store)) {
+        if (v && typeof v.clearLayers === 'function') {
+            try { v.clearLayers() } catch (_) {}
+        }
+    }
     const tile = store.highlightTile
     if (store.differenceTile) {
         const names = store.differenceHidLayers || []
